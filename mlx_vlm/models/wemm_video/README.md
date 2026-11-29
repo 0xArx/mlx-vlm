@@ -4,19 +4,50 @@ Native MLX inference for Tencent's [WeMM-Video](https://github.com/Tencent/WeMM-
 family: Qwen3.5 vision/text, a Whisper encoder, and a windowed Q-Former. Inputs
 can contain text, images, audio, and video with its soundtrack; output is text.
 
-The loader recognizes `WeMMVideoForConditionalGeneration`, including dense
-checkpoints whose `model_type` is `qwen3_5`, and `wemm_qwen3_5_moe` checkpoints.
+MLX checkpoints use `"model_type": "wemm_video"` for both dense and MoE models.
+Tencent's original configs must be normalized before loading or conversion:
+the dense configs declare `qwen3_5`, and the MoE config declares
+`wemm_qwen3_5_moe`. Unmodified Tencent repository IDs are not supported by the
+generic loader.
 All four sizes (2B, 4B, 9B, and 35B-A3B) have been exercised end to end in
 BF16 and converted MLX 8-bit and 4-bit form. Loading the native processor does
 not require `trust_remote_code=True`.
 
+## Prepare a checkpoint
+
+Download into a local directory, then normalize its config. This leaves the
+shared Hugging Face cache unchanged. Use the same procedure for the other sizes.
+
+```python
+import json
+from pathlib import Path
+from huggingface_hub import snapshot_download
+
+path = Path(snapshot_download(
+    "tencent/WeMM-Video-2B",
+    revision="3f4faa80d947769f032b04f105317e1f25844082",
+    local_dir="WeMM-Video-2B",
+    allow_patterns=["*.safetensors", "*.json", "*.jinja", "*.txt", "*.model"],
+))
+config_file = path / "config.json"
+config = json.loads(config_file.read_text())
+config["model_type"] = "wemm_video"
+config.pop("auto_map", None)
+config_file.write_text(json.dumps(config, indent=2) + "\n")
+```
+
+For an existing MLX export, apply the same config edits to its local directory;
+the weights do not need reconversion. Removing the upstream `auto_map` entries
+keeps loading on the native MLX implementation. The model package registers its
+processor using the existing `install_auto_processor_patch` helper.
+
 ## Text, images, and audio
 
 ```bash
-mlx_vlm.generate --model tencent/WeMM-Video-2B \
+mlx_vlm.generate --model WeMM-Video-2B \
   --prompt "What is in this picture?" --image picture.jpg --max-tokens 128
 
-mlx_vlm.generate --model tencent/WeMM-Video-2B \
+mlx_vlm.generate --model WeMM-Video-2B \
   --prompt "Transcribe the speech." --audio speech.wav --max-tokens 128
 ```
 
@@ -30,7 +61,7 @@ tokens with the timestamps of the sampled frames.
 from mlx_vlm import load, generate
 from mlx_vlm.prompt_utils import apply_chat_template
 
-model, processor = load("tencent/WeMM-Video-2B")
+model, processor = load("WeMM-Video-2B")
 clip = "clip.mp4"
 prompt = apply_chat_template(
     processor, model.config,
@@ -58,7 +89,7 @@ multiple media items, per call. Use `enable_thinking=True` to request reasoning.
 ## Conversion
 
 ```bash
-mlx_vlm.convert --hf-path tencent/WeMM-Video-2B \
+mlx_vlm.convert --hf-path WeMM-Video-2B \
   --mlx-path WeMM-Video-2B-MLX-4bit -q --q-bits 4 --q-group-size 64
 ```
 
@@ -70,10 +101,10 @@ output-quality parity is not established; see the observed limitations below.
 
 ## Validation
 
-Tests cover architecture dispatch, dense/MoE forwards, idempotent checkpoint
+Tests cover normalized model dispatch, dense/MoE forwards, idempotent checkpoint
 conversion, independent image/video/audio insertion, timestamp grouping,
 mixed audio ordering, preserving video paths for soundtrack extraction, and
-processor save/reload without an upstream-code prompt for the MoE checkpoint.
+processor save/reload without an upstream-code prompt for normalized checkpoints.
 Shared model cases exercise audio segment independence, overlapping windows,
 and multiple queries without stored reference fixtures. Full-size 2B audio
 embeddings were separately compared

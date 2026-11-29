@@ -872,8 +872,7 @@ def test_native_processor_dispatch(tmp_path, monkeypatch, name, case, remote):
         source = "test/checkpoint" if remote else tmp_path
         assert load_processor(source, trust_remote_code=False) is processor
         loader.assert_called_once_with(source, trust_remote_code=False)
-        expected_path = tmp_path if case["processor"] == "wemm_video" else source
-        assert tokenizer.call_args.args == (expected_path,)
+        assert tokenizer.call_args.args == (source,)
 
 
 @pytest.mark.parametrize("name,case", DATA["native_qwen_checkpoints"].items())

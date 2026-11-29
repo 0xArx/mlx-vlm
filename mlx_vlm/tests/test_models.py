@@ -7002,16 +7002,7 @@ def test_lfm3_quantized_checkpoint_roundtrip(tmp_path, lfm3_case):
         ({"model_type": "lfm3_omni", "architectures": ["D1Model"]}, "d1_lfm3_omni"),
         ({"model_type": "lfm3_vl"}, "lfm3_vl"),
         ({"model_type": "qwen3_5"}, "qwen3_5"),
-        *[
-            (
-                {
-                    "model_type": raw,
-                    "architectures": ["WeMMVideoForConditionalGeneration"],
-                },
-                "wemm_video",
-            )
-            for raw in ("qwen3_5", "wemm_qwen3_5_moe", "wemm_video")
-        ],
+        ({"model_type": "wemm_video"}, "wemm_video"),
     ],
 )
 def test_get_model_and_args_routes_checkpoint_architectures(config, expected):

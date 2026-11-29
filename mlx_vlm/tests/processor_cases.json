@@ -47,15 +47,14 @@
     "qwen3_vl": {"processor": "qwen3_vl", "config": {"model_type": "qwen3_vl"}},
     "wemm_dense": {
       "processor": "wemm_video",
-      "config": {"model_type": "qwen3_5", "architectures": ["WeMMVideoForConditionalGeneration"], "audio_config": {"num_mel_bins": 4}}
+      "config": {"model_type": "wemm_video", "text_config": {"model_type": "qwen3_5_text"}, "audio_config": {"num_mel_bins": 4}}
     },
     "wemm_moe": {
       "processor": "wemm_video",
       "config": {
-        "model_type": "wemm_qwen3_5_moe",
+        "model_type": "wemm_video",
         "audio_config": {"num_mel_bins": 4},
-        "architectures": ["WeMMVideoForConditionalGeneration"],
-        "auto_map": {"AutoConfig": "configuration_wemm.WeMMConfig"}
+        "text_config": {"model_type": "qwen3_5_moe_text", "num_experts": 2}
       }
     }
   },
@@ -131,6 +130,7 @@
     "ernie4_5_moe_vl": {"class": "Ernie4_5_VLProcessor"}
   },
   "routes": [
+    ["wemm_video", "wemm_video", "WeMMVideoProcessor"],
     ["inkling2", "inkling2", "Inkling2Processor"],
     ["mistral_large4", "mistral_large4", "Mistral3Processor"],
     ["ricursive", "ricursive", "PreTrainedTokenizerFast"],

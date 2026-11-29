@@ -225,12 +225,7 @@ def get_model_type(config: dict) -> Optional[str]:
 
     architectures = set(config.get("architectures") or ())
     dflash_config = config.get("dflash_config")
-    if (
-        "WeMMVideoForConditionalGeneration" in architectures
-        or model_type == "wemm_qwen3_5_moe"
-    ):
-        model_type = "wemm_video"
-    elif "Lfm2BidirectionalForMaskedLM" in architectures:
+    if "Lfm2BidirectionalForMaskedLM" in architectures:
         model_type = "lfm2_encoder"
     elif "RadioMBartPrefixForCausalLM" in architectures:
         model_type = "nemotron_parse_v3_5"
@@ -1108,39 +1103,7 @@ def load_image_processor(model_path: Union[str, Path], **kwargs) -> BaseImagePro
 def load_processor(
     model_path, add_detokenizer=True, eos_token_ids=None, **kwargs
 ) -> ProcessorMixin:
-    config_path = Path(model_path) / "config.json"
-    if (
-        not config_path.is_file()
-        and not Path(model_path).is_absolute()
-        and "/" in str(model_path)
-    ):
-        from huggingface_hub import hf_hub_download
-
-        config_path = Path(
-            hf_hub_download(
-                str(model_path),
-                "config.json",
-                **{
-                    key: kwargs[key]
-                    for key in (
-                        "revision",
-                        "cache_dir",
-                        "token",
-                        "local_files_only",
-                        "force_download",
-                    )
-                    if key in kwargs
-                },
-            )
-        )
-    config = json.loads(config_path.read_text()) if config_path.is_file() else {}
-    if get_model_type(config) == "wemm_video":
-        from .models.wemm_video.processing_wemm_video import WeMMVideoProcessor
-
-        processor = WeMMVideoProcessor.from_pretrained(model_path, **kwargs)
-        model_path = config_path.parent
-    else:
-        processor = AutoProcessor.from_pretrained(model_path, **kwargs)
+    processor = AutoProcessor.from_pretrained(model_path, **kwargs)
     if add_detokenizer:
         detokenizer_class = load_tokenizer(model_path, return_tokenizer=False)
 

@@ -1110,12 +1110,12 @@ def load_processor(
 ) -> ProcessorMixin:
     processor = AutoProcessor.from_pretrained(model_path, **kwargs)
     if add_detokenizer:
-        tokenizer_obj = getattr(processor, "tokenizer", processor)
-        tokenizer_path = Path(model_path)
-        resolved_path = getattr(tokenizer_obj, "name_or_path", None)
-        if not tokenizer_path.is_dir() and isinstance(resolved_path, (str, Path)):
-            tokenizer_path = Path(resolved_path) if resolved_path else tokenizer_path
-        detokenizer_class = load_tokenizer(tokenizer_path, return_tokenizer=False)
+        detokenizer_class = load_tokenizer(model_path, return_tokenizer=False)
+
+        # Get the tokenizer object
+        tokenizer_obj = (
+            processor.tokenizer if hasattr(processor, "tokenizer") else processor
+        )
 
         # Non-text models (depth, detection) have no decode(); skip detokenizer
         try:

@@ -861,7 +861,6 @@ def test_auto_processor_routes_to_custom_loader(
 def test_native_processor_dispatch(tmp_path, name, case, remote, trust):
     _write_configs(tmp_path, config=case["config"])
     processor = _native_qwen_processor(case["processor"])
-    processor.tokenizer.name_or_path = str(tmp_path)
     hub_options = dict(
         revision="pinned-revision",
         cache_dir=str(tmp_path / "cache"),
@@ -899,7 +898,7 @@ def test_native_processor_dispatch(tmp_path, name, case, remote, trust):
             **hub_options,
             _raise_exceptions_for_missing_entries=False,
         )
-        assert tokenizer.call_args.args == (tmp_path,)
+        assert tokenizer.call_args.args == (source,)
 
 
 @pytest.mark.parametrize("config", [None, {"model_type": "unknown_native_processor"}])

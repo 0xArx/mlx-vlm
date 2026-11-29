@@ -116,11 +116,70 @@ def set_masks(length, state_len, question, window):
     return {"full_attention": full, "sliding_attention": sliding, "conv": None}
 
 
-class SystemOne(SystemOneApi):
-    """The reference engine's `run` over an MLX d1 model: one unpadded row per
-    group of `set_size` questions, each state media item encoded once."""
+def _chunked_sliding_plan(length, window, chunk_size=1024):
+    """Precompute sliding-window query chunks and masks once for all sliding layers."""
+    plan = []
+    for s in range(0, length, chunk_size):
+        e = min(s + chunk_size, length)
+        ks = max(0, s - window + 1)
+        q_pos = mx.arange(s, e)[:, None]
+        k_pos = mx.arange(ks, e)[None, :]
+        diff = q_pos - k_pos
+        plan.append((s, e, ks, (diff >= 0) & (diff < window)))
+    return plan
 
-    def __init__(self, model, processor, calibration=None):
+
+def _chunked_sliding_attention(attn, x, plan):
+    """Exact causal sliding-window attention without materializing an L x L mask."""
+    batch, length, _ = x.shape
+    q = attn.q_norm(attn.q_proj(x).reshape(batch, length, attn.n_heads, attn.head_dim))
+    k = attn.k_norm(
+        attn.k_proj(x).reshape(batch, length, attn.n_kv_heads, attn.head_dim)
+    )
+    v = (
+        attn.v_proj(x)
+        .reshape(batch, length, attn.n_kv_heads, attn.head_dim)
+        .transpose(0, 2, 1, 3)
+    )
+    q = attn.rope(q.transpose(0, 2, 1, 3), 0, None)
+    k = attn.rope(k.transpose(0, 2, 1, 3), 0, None)
+    chunks = [
+        mx.fast.scaled_dot_product_attention(
+            q[:, :, s:e, :],
+            k[:, :, ks:e, :],
+            v[:, :, ks:e, :],
+            scale=attn.scale,
+            mask=mask_c,
+        )
+        for s, e, ks, mask_c in plan
+    ]
+    out = mx.concatenate(chunks, axis=2) if len(chunks) > 1 else chunks[0]
+    out = out.transpose(0, 2, 1, 3)
+    out = out * mx.sigmoid(attn.gate_proj(x))[..., None]
+    return attn.o_proj(out.reshape(batch, length, -1))
+
+
+def _run_decoder_layer(layer, x, full_mask, sliding_mask, sliding_plan, conv_mask):
+    """Run one LFM3 DecoderLayer using optimized masks or chunked sliding attention."""
+    if layer.layer_type == "sliding_attention" and sliding_plan is not None:
+        h = layer.operator_norm(x)
+        h = _chunked_sliding_attention(layer.self_attn, h, sliding_plan)
+        x = x + (layer.post_operator_norm(h) if layer.use_sandwich_norm else h)
+        h = layer.feed_forward(layer.ffn_norm(x))
+        return x + (layer.post_ffn_norm(h) if layer.use_sandwich_norm else h)
+    mask = (
+        full_mask
+        if layer.layer_type == "full_attention"
+        else sliding_mask if layer.layer_type == "sliding_attention" else conv_mask
+    )
+    return layer(x, mask, None)
+
+
+class SystemOne(SystemOneApi):
+    """The reference engine's `run` over an MLX d1 model: packs up to `set_size`
+    questions per state and batches packed rows on GPU in `run`."""
+
+    def __init__(self, model, processor, calibration=None, max_batch_size=64):
         config = model.config
         self.model, self.processor, self.calibration = model, processor, calibration
         self.tokenizer = tokenizer = processor.tokenizer
@@ -134,6 +193,7 @@ class SystemOne(SystemOneApi):
             processor, int(pixels) if pixels else config.d1_vision_max_pixels
         )
         self.set_size = config.d1_set_size
+        self.max_batch_size = max(1, int(max_batch_size))
         bos = getattr(tokenizer, "bos_token", None)
         self.bos = bos if isinstance(bos, str) else ""
         self.state_style, self.system, self.lead = (
@@ -144,12 +204,42 @@ class SystemOne(SystemOneApi):
 
     def run(self, requests, set_size=None):
         size = group_size(set_size) or self.set_size
-        return [
-            self._request(state, qs, media_list(media), size)
-            for state, qs, media in requests
-        ]
+        if not requests:
+            return []
+        if len(requests) == 1:
+            state, qs, media = requests[0]
+            if len(qs) <= size:
+                return [self._request(state, qs, media_list(media), size)]
 
-    def _request(self, state, qs, media, size):
+        packed = []
+        results = [([None] * len(qs), 0) for _, qs, _ in requests]
+        req_probs = [r[0] for r in results]
+        req_tokens = [0] * len(requests)
+
+        for req_idx, (state, qs, media) in enumerate(requests):
+            rows, read = self._pack_request(state, qs, media_list(media), size)
+            req_tokens[req_idx] = read
+            for row in rows:
+                row["req_idx"] = req_idx
+                packed.append(row)
+
+        order = sorted(
+            range(len(packed)),
+            key=lambda i: (bool(packed[i]["media"]), len(packed[i]["ids"])),
+        )
+        for start in range(0, len(order), self.max_batch_size):
+            batch_rows = [packed[i] for i in order[start : start + self.max_batch_size]]
+            hidden_b = self.model.d1_hidden_batch(
+                [
+                    (r["ids"], r["state_len"], r["question"], r["media"])
+                    for r in batch_rows
+                ]
+            )
+            self._read_batch(batch_rows, hidden_b, req_probs)
+
+        return [(req_probs[i], req_tokens[i]) for i in range(len(requests))]
+
+    def _pack_request(self, state, qs, media, size):
         if (
             any(isinstance(q, (Box, Boxes)) for q in qs)
             and (n := sum(m.type == "image" for m in media)) != 1
@@ -167,9 +257,10 @@ class SystemOne(SystemOneApi):
         # the towers never see the text: one encoding serves every row
         state_media = [self.model.d1_features(p) for p in parts]
         voices = [[self.model.d1_features(p) for p in own] for _, own in placed]
-        mx.eval(state_media, voices)
+        if state_media or any(voices):
+            mx.eval(state_media, voices)
         header = question_header(tokenizer, state)
-        probs, read = [None] * len(qs), 0
+        rows, read = [], 0
         for k in range(0, len(qs), size):
             group = qs[k : k + size]
             suffixes = [text for text, _ in placed[k : k + size]]
@@ -195,7 +286,6 @@ class SystemOne(SystemOneApi):
             )
             read += len(ids)
             row_media = state_media + [f for own in voices[k : k + size] for f in own]
-            hidden = self.model.d1_hidden(ids, state_len, question, row_media)
             positions = (
                 state_positions(
                     tokenizer, state, prefix, text, self.state_style, encoded=encoded
@@ -203,9 +293,81 @@ class SystemOne(SystemOneApi):
                 if reads
                 else None
             )
-            for j, p in enumerate(self._read(group, ends, hidden, positions)):
-                probs[k + j] = p
+            rows.append(
+                {
+                    "q_offset": k,
+                    "group": group,
+                    "ends": ends,
+                    "ids": ids,
+                    "state_len": state_len,
+                    "question": question,
+                    "media": row_media,
+                    "positions": positions,
+                }
+            )
+        return rows, read
+
+    def _request(self, state, qs, media, size):
+        rows, read = self._pack_request(state, qs, media, size)
+        probs = [None] * len(qs)
+        for row in rows:
+            hidden = self.model.d1_hidden(
+                row["ids"], row["state_len"], row["question"], row["media"]
+            )
+            for j, p in enumerate(
+                self._read(row["group"], row["ends"], hidden, row["positions"])
+            ):
+                probs[row["q_offset"] + j] = p
         return probs, read
+
+    def _read_batch(self, batch_rows, hidden_b, req_probs):
+        """Read all slot logits for a GPU batch in one matmul per shared table."""
+        codes = []
+        for b, r in enumerate(batch_rows):
+            for j, (q, slots) in enumerate(zip(r["group"], r["ends"])):
+                if isinstance(q, Read):
+                    req_probs[r["req_idx"]][r["q_offset"] + j] = self._pointer(
+                        q, hidden_b[b, : len(r["ids"])], slots, r["positions"]
+                    )
+                else:
+                    for rq, at in zip(question_slots(q, self.tokenizer), slots):
+                        codes.append((b, j, rq, at, not typed(q)))
+        tables = {}
+        for i, (_, _, rq, _, _) in enumerate(codes):
+            table = readout_table(self.tokenizer, rq)
+            tables.setdefault(id(table), (table, []))[1].append(i)
+        embed = self.model.language_model.model.embed_tokens
+        scores = []
+        for (tokens, forms, _), c_rows in tables.values():
+            b_idx = mx.array([codes[i][0] for i in c_rows])
+            t_idx = mx.array([codes[i][3] for i in c_rows])
+            logits = hidden_b[b_idx, t_idx] @ embed(mx.array(tokens)).T
+            scores.append((c_rows, forms, logits.astype(mx.float32)))
+        if scores:
+            mx.eval([logits for _, _, logits in scores])
+        slot_probs = [None] * len(codes)
+        for c_rows, forms, logits in scores:
+            best = np.array(logits)[:, forms].max(-1)
+            for i, values in zip(c_rows, best.tolist()):
+                _, _, rq, _, tempered = codes[i]
+                slot_probs[i] = probabilities(
+                    rq, values, self.calibration if tempered else None
+                )
+        per_bj = {}
+        for i, (b, j, _, _, _) in enumerate(codes):
+            per_bj.setdefault((b, j), []).append(slot_probs[i])
+        for b, r in enumerate(batch_rows):
+            for j, q in enumerate(r["group"]):
+                if isinstance(q, Read):
+                    continue
+                own = per_bj[(b, j)]
+                if isinstance(q, Choice) and q.multiple:
+                    val = [p[0] for p in own]
+                elif isinstance(q, (Box, Boxes)):
+                    val = own
+                else:
+                    val = own[0]
+                req_probs[r["req_idx"]][r["q_offset"] + j] = val
 
     def _read(self, group, ends, hidden, positions):
         """Each question's probabilities at its slots: option codes through the
@@ -402,25 +564,89 @@ class D1:
     def d1_hidden(self, ids, state_len, question, media=()):
         """The final hidden states [T, D] of one packed row under set attention,
         `media` (token, features) pairs scattered at their placeholders in order."""
+        return self.d1_hidden_batch([(ids, state_len, question, media)])[0]
+
+    def d1_hidden_batch(self, rows):
+        """The final hidden states [B, L, D] of one or more packed rows under set
+        attention. Right-pads batched rows to a multiple of 8, skips dense full
+        masks for single-question batches, and chunks long sliding-window layers."""
         backbone = self.language_model.model
-        tokens = np.asarray(ids)
-        h = backbone.embed_tokens(mx.array(tokens))
-        for token in dict.fromkeys(t for t, _ in media):
-            at = np.flatnonzero(tokens == token)
-            features = mx.concatenate([f for t, f in media if t == token])
-            if len(at) != features.shape[0]:
-                raise ValueError(
-                    f"placeholders {token} ({len(at)}) and features ({features.shape[0]}) do not match"
-                )
-            h[mx.array(at)] = features.astype(h.dtype)
-        # shortcut: one dense T x T mask a row; chunk the queries for very long states
-        masks = set_masks(
-            len(ids), state_len, question, self.config.text_config.sliding_window
-        )
-        h = h[None]
+        window = int(self.config.text_config.sliding_window)
+        pad_id = int(getattr(self.config, "pad_token_id", 0) or 0)
+
+        bsz = len(rows)
+        lengths = [len(ids) for ids, _, _, _ in rows]
+        max_len = max(lengths)
+        pad_len = ((max_len + 7) // 8) * 8 if bsz > 1 and max_len % 8 != 0 else max_len
+
+        tok_np = np.full((bsz, pad_len), pad_id, dtype=np.int32)
+        for b, (ids, _, _, _) in enumerate(rows):
+            tok_np[b, : lengths[b]] = ids
+        h = backbone.embed_tokens(mx.array(tok_np))
+
+        if any(media for _, _, _, media in rows):
+            scattered = []
+            for b, (_, _, _, media) in enumerate(rows):
+                hb = h[b]
+                if media:
+                    row_tokens = tok_np[b]
+                    for token in dict.fromkeys(t for t, _ in media):
+                        at = np.flatnonzero(row_tokens == token)
+                        features = mx.concatenate([f for t, f in media if t == token])
+                        if len(at) != features.shape[0]:
+                            raise ValueError(
+                                f"placeholders {token} ({len(at)}) and features ({features.shape[0]}) do not match"
+                            )
+                        hb[mx.array(at)] = features.astype(hb.dtype)
+                scattered.append(hb)
+            h = mx.stack(scattered, axis=0)
+
+        all_single_q = all((max(q) <= 1 if q else True) for _, _, q, _ in rows)
+        all_same_len = all(length == pad_len for length in lengths)
+
+        if all_single_q and all_same_len:
+            full_mask = None
+        elif all_single_q:
+            valid_np = np.zeros((bsz, pad_len), dtype=bool)
+            for b, length in enumerate(lengths):
+                valid_np[b, :length] = True
+            full_mask = mx.array(valid_np)[:, None, None, :]
+        else:
+            pos = np.arange(pad_len)
+            full_np = np.zeros((bsz, pad_len, pad_len), dtype=bool)
+            for b, (_, state_len, question, _) in enumerate(rows):
+                length = lengths[b]
+                grp = np.zeros(pad_len, dtype=np.int32)
+                grp[:length] = question
+                key_valid = pos[None, :] < length
+                q_in_state = pos[:, None] < state_len
+                k_in_state = pos[None, :] < state_len
+                same_q = (grp[:, None] == grp[None, :]) & (grp[:, None] > 0)
+                full_np[b] = key_valid & (q_in_state | k_in_state | same_q)
+            full_mask = mx.array(full_np)[:, None, :, :]
+
+        sliding_plan = None
+        if pad_len > max(window, 512):
+            sliding_mask = None
+            sliding_plan = _chunked_sliding_plan(pad_len, window)
+        elif pad_len <= window:
+            sliding_mask = "causal"
+        else:
+            sliding_mask = create_causal_mask(pad_len, window_size=window)
+
+        if all_same_len:
+            conv_mask = None
+        else:
+            valid_np = np.zeros((bsz, pad_len), dtype=bool)
+            for b, length in enumerate(lengths):
+                valid_np[b, :length] = True
+            conv_mask = mx.array(valid_np)
+
         for layer in backbone.layers:
-            h = layer(h, masks[layer.layer_type], None)
-        return backbone.embedding_norm(h)[0]
+            h = _run_decoder_layer(
+                layer, h, full_mask, sliding_mask, sliding_plan, conv_mask
+            )
+        return backbone.embedding_norm(h)
 
 
 class Model(D1, Lfm3VlModel):

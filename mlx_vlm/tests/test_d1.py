@@ -386,7 +386,17 @@ def test_tiny_model_answers_every_type(tiny_model):
     # each group repeats the state
     assert alone["usage"]["input_tokens"] > out["usage"]["input_tokens"]
     batch = tiny_model.system_one_batch([(TICKET, QUESTIONS), (INVOICE, VALUES)])
-    assert batch[0]["answers"] == tiny_model.system_one(TICKET, QUESTIONS)["answers"]
+    single = tiny_model.system_one(TICKET, QUESTIONS)["answers"]
+    assert set(batch[0]["answers"]) == set(single)
+    for name, s_ans in single.items():
+        b_ans = batch[0]["answers"][name]
+        for k, v in s_ans.items():
+            if isinstance(v, float):
+                assert b_ans[k] == pytest.approx(v, abs=1e-4)
+            elif isinstance(v, dict) and all(isinstance(x, float) for x in v.values()):
+                assert b_ans[k] == pytest.approx(v, abs=1e-4)
+            else:
+                assert b_ans[k] == v
     with pytest.raises(ValueError, match="score_readout"):
         tiny_model.system_one(TICKET, QUESTIONS, score_readout="mode")
     with pytest.raises(ValueError, match="'oops'"):
@@ -690,3 +700,51 @@ def test_d1_omni_2b_card_answers():
     assert out["answers"]["beeps"]["number"] == 3.0
     assert out["answers"]["speech"]["noul"] < 0.5
     assert out["usage"]["input_tokens"] == 113
+
+
+def test_system_one_batch_matches_single_requests(tiny_model):
+    requests = [
+        (TICKET, QUESTIONS),
+        (INVOICE, VALUES),
+        ("Short ticket asking for a refund.", {"refund": QUESTIONS["refund"]}),
+        (
+            "Another longer ticket describing a shipping delay and billing problem.",
+            {"team": QUESTIONS["team"], "urgency": QUESTIONS["urgency"]},
+        ),
+    ]
+    batched = tiny_model.system_one_batch(requests)
+    singles = [tiny_model.system_one(state, qs) for state, qs in requests]
+    assert len(batched) == len(singles)
+    for b_out, s_out in zip(batched, singles):
+        assert b_out["usage"] == s_out["usage"]
+        for name, s_ans in s_out["answers"].items():
+            b_ans = b_out["answers"][name]
+            if s_ans["type"] == "noul":
+                assert math.isclose(b_ans["noul"], s_ans["noul"], abs_tol=2e-3)
+            elif "probabilities" in s_ans:
+                for k, v in s_ans["probabilities"].items():
+                    assert math.isclose(b_ans["probabilities"][k], v, abs_tol=2e-3)
+            elif "found" in s_ans:
+                assert math.isclose(b_ans["found"], s_ans["found"], abs_tol=2e-3)
+
+
+def test_chunked_sliding_attention_matches_dense(tiny_model):
+    from mlx_vlm.models.cache import create_causal_mask
+
+    sliding_layers = [
+        layer
+        for layer in tiny_model.language_model.model.layers
+        if layer.layer_type == "sliding_attention"
+    ]
+    assert sliding_layers
+    attn = sliding_layers[0].self_attn
+    window = int(tiny_model.config.text_config.sliding_window)
+    length = window * 3 + 5
+    x = mx.random.normal((2, length, tiny_model.config.text_config.hidden_size))
+    dense_mask = create_causal_mask(length, window_size=window)
+    dense_out = attn(x, dense_mask, None, None)
+    plan = d1._chunked_sliding_plan(length, window, chunk_size=max(4, window + 2))
+    chunked_out = d1._chunked_sliding_attention(attn, x, plan)
+    mx.eval(dense_out, chunked_out)
+    max_diff = float(mx.max(mx.abs(dense_out - chunked_out)).item())
+    assert max_diff < 1e-4

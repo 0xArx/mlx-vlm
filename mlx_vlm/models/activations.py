@@ -5,7 +5,10 @@ import mlx.nn as nn
 
 
 @partial(mx.compile, shapeless=True)
-def swiglu(gate, x):
+def swiglu(gate, x, upcast=False):
+    if upcast:
+        # PyTorch SiLU rounds once, before the separate multiplication by x.
+        return nn.silu(gate.astype(mx.float32)).astype(gate.dtype) * x
     return nn.silu(gate) * x
 
 

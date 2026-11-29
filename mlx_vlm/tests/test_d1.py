@@ -387,16 +387,7 @@ def test_tiny_model_answers_every_type(tiny_model):
     assert alone["usage"]["input_tokens"] > out["usage"]["input_tokens"]
     batch = tiny_model.system_one_batch([(TICKET, QUESTIONS), (INVOICE, VALUES)])
     single = tiny_model.system_one(TICKET, QUESTIONS)["answers"]
-    assert set(batch[0]["answers"]) == set(single)
-    for name, s_ans in single.items():
-        b_ans = batch[0]["answers"][name]
-        for k, v in s_ans.items():
-            if isinstance(v, float):
-                assert b_ans[k] == pytest.approx(v, abs=1e-4)
-            elif isinstance(v, dict) and all(isinstance(x, float) for x in v.values()):
-                assert b_ans[k] == pytest.approx(v, abs=1e-4)
-            else:
-                assert b_ans[k] == v
+    assert_nested_close(batch[0]["answers"], single)
     with pytest.raises(ValueError, match="score_readout"):
         tiny_model.system_one(TICKET, QUESTIONS, score_readout="mode")
     with pytest.raises(ValueError, match="'oops'"):
@@ -702,7 +693,29 @@ def test_d1_omni_2b_card_answers():
     assert out["usage"]["input_tokens"] == 113
 
 
-def test_system_one_batch_matches_single_requests(tiny_model):
+def assert_nested_close(actual, expected):
+    if isinstance(expected, dict):
+        assert list(actual) == list(expected)
+        for key in expected:
+            assert_nested_close(actual[key], expected[key])
+    elif isinstance(expected, (list, tuple)):
+        assert len(actual) == len(expected)
+        for a, e in zip(actual, expected):
+            assert_nested_close(a, e)
+    elif isinstance(expected, float):
+        assert actual == pytest.approx(expected, abs=1e-4)
+    else:
+        assert actual == expected
+
+
+@pytest.mark.parametrize("set_size", [None, 1])
+@pytest.mark.parametrize("max_batch_size", [2, 64])
+def test_system_one_batch_matches_single_requests(
+    tiny_model, monkeypatch, set_size, max_batch_size
+):
+    from PIL import Image
+
+    monkeypatch.setattr(tiny_model.engine, "max_batch_size", max_batch_size)
     requests = [
         (TICKET, QUESTIONS),
         (INVOICE, VALUES),
@@ -711,40 +724,88 @@ def test_system_one_batch_matches_single_requests(tiny_model):
             "Another longer ticket describing a shipping delay and billing problem.",
             {"team": QUESTIONS["team"], "urgency": QUESTIONS["urgency"]},
         ),
+        (
+            None,
+            {
+                "count": {
+                    "type": "number",
+                    "instructions": "How many?",
+                    "range": [0, 4],
+                    "step": 1,
+                },
+                "where": {"type": "box", "instructions": "Where?"},
+                "all": {"type": "boxes", "instructions": "Every one.", "max": 2},
+            },
+            [Image.new("RGB", (20, 28), "red")],
+        ),
     ]
-    batched = tiny_model.system_one_batch(requests)
-    singles = [tiny_model.system_one(state, qs) for state, qs in requests]
-    assert len(batched) == len(singles)
-    for b_out, s_out in zip(batched, singles):
-        assert b_out["usage"] == s_out["usage"]
-        for name, s_ans in s_out["answers"].items():
-            b_ans = b_out["answers"][name]
-            if s_ans["type"] == "noul":
-                assert math.isclose(b_ans["noul"], s_ans["noul"], abs_tol=2e-3)
-            elif "probabilities" in s_ans:
-                for k, v in s_ans["probabilities"].items():
-                    assert math.isclose(b_ans["probabilities"][k], v, abs_tol=2e-3)
-            elif "found" in s_ans:
-                assert math.isclose(b_ans["found"], s_ans["found"], abs_tol=2e-3)
+    batched = tiny_model.system_one_batch(requests, set_size=set_size)
+    singles = [
+        tiny_model.system_one(*request, set_size=set_size) for request in requests
+    ]
+    assert_nested_close(batched, singles)
+    assert tiny_model.system_one_batch([]) == []
 
 
-def test_chunked_sliding_attention_matches_dense(tiny_model):
+@pytest.mark.parametrize("sandwich", [False, True])
+def test_chunked_sliding_attention_matches_dense(tiny_model, monkeypatch, sandwich):
     from mlx_vlm.models.cache import create_causal_mask
 
-    sliding_layers = [
+    layer = next(
         layer
         for layer in tiny_model.language_model.model.layers
         if layer.layer_type == "sliding_attention"
-    ]
-    assert sliding_layers
-    attn = sliding_layers[0].self_attn
-    window = int(tiny_model.config.text_config.sliding_window)
-    length = window * 3 + 5
-    x = mx.random.normal((2, length, tiny_model.config.text_config.hidden_size))
-    dense_mask = create_causal_mask(length, window_size=window)
-    dense_out = attn(x, dense_mask, None, None)
-    plan = d1._chunked_sliding_plan(length, window, chunk_size=max(4, window + 2))
-    chunked_out = d1._chunked_sliding_attention(attn, x, plan)
-    mx.eval(dense_out, chunked_out)
-    max_diff = float(mx.max(mx.abs(dense_out - chunked_out)).item())
-    assert max_diff < 1e-4
+    )
+    monkeypatch.setattr(layer, "use_sandwich_norm", sandwich)
+    window = tiny_model.config.text_config.sliding_window
+    # Cross the 1024-query chunk boundary with a partial final chunk.
+    x = mx.random.normal((2, 1031, tiny_model.config.text_config.hidden_size))
+    dense = layer(x, create_causal_mask(x.shape[1], window_size=window))
+    chunked = layer(x, sliding_window=window)
+    mx.eval(dense, chunked)
+    np.testing.assert_allclose(np.array(chunked), np.array(dense), atol=1e-4, rtol=1e-5)
+
+
+@pytest.mark.parametrize("window", [None, 1, 8, 32])
+def test_shared_chunked_attention(window):
+    from mlx_vlm.models.base import chunked_attention
+    from mlx_vlm.models.cache import create_causal_mask
+
+    q = mx.random.normal((2, 4, 25, 16))
+    k, v = [mx.random.normal((2, 2, 25, 16)) for _ in range(2)]
+    mask = create_causal_mask(25, window_size=window) if window is not None else None
+    dense = mx.fast.scaled_dot_product_attention(q, k, v, scale=0.25, mask=mask)
+    chunked = chunked_attention(q, k, v, 0.25, 7, window_size=window)
+    np.testing.assert_allclose(np.array(chunked), np.array(dense), atol=1e-5, rtol=1e-5)
+
+
+@pytest.mark.parametrize("multiple_questions", [False, True])
+def test_padded_hidden_states_match_dense_rows(tiny_model, multiple_questions):
+    from mlx_vlm.models.cache import create_causal_mask
+
+    backbone = tiny_model.language_model.model
+    window = tiny_model.config.text_config.sliding_window
+    rows = []
+    for length in (19, 529):
+        state_len = length // 2
+        question = [-1] * state_len + [1] * (length - state_len)
+        if multiple_questions:
+            question[-5:] = [2] * 5
+        rows.append(([1] * length, state_len, question, ()))
+    batched = tiny_model.d1_hidden_batch(rows)
+    for b, (ids, state_len, question, _) in enumerate(rows):
+        pos, group = mx.arange(len(ids)), mx.array(question)
+        masks = {
+            "full_attention": (pos[:, None] < state_len)
+            | (pos[None, :] < state_len)
+            | (group[:, None] == group[None, :]),
+            "sliding_attention": create_causal_mask(len(ids), window_size=window),
+            "conv": None,
+        }
+        dense = backbone.embed_tokens(mx.array([ids]))
+        for layer in backbone.layers:
+            dense = layer(dense, masks[layer.layer_type])
+        dense = backbone.embedding_norm(dense)[0]
+        np.testing.assert_allclose(
+            np.array(batched[b, : len(ids)]), np.array(dense), atol=1e-4, rtol=1e-4
+        )

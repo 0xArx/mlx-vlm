@@ -1,3 +1,5 @@
+# Copyright © 2026 Neywa Labs Inc.
+
 """Array padding shared by inference and training."""
 
 from __future__ import annotations

@@ -17,7 +17,7 @@ import mlx.core as mx
 import numpy as np
 import requests
 
-from ...batching import pad_arrays
+from ...batching import batch_indices, pad_arrays
 from ..cache import create_causal_mask
 from ..lfm3_vl.lfm3_vl import Model as Lfm3VlModel
 from .api import SCORE_READOUT, SystemOneApi
@@ -95,7 +95,8 @@ def pack_set(tokenizer, prefix, suffixes, header, slot_offsets, first_ids):
     ends = [positions(0, len(ids) - state, len(ids) - 1)]
     for k, suffix in enumerate(suffixes[1:], 2):
         own = tokenizer.encode(header + suffix, add_special_tokens=False)
-        ids, question = ids + own, question + [k] * len(own)
+        ids.extend(own)
+        question.extend([k] * len(own))
         ends.append(positions(k - 1, len(own), len(ids) - 1))
     return ids, state, question, ends
 
@@ -136,7 +137,9 @@ class SystemOne(SystemOneApi):
     """The reference engine's `run` over an MLX d1 model: packs up to `set_size`
     questions per state and batches packed rows on GPU in `run`."""
 
-    def __init__(self, model, processor, calibration=None, max_batch_size=64):
+    def __init__(
+        self, model, processor, calibration=None, max_batch_size=64, token_budget=65536
+    ):
         config = model.config
         self.model, self.processor, self.calibration = model, processor, calibration
         self.tokenizer = tokenizer = processor.tokenizer
@@ -151,6 +154,7 @@ class SystemOne(SystemOneApi):
         )
         self.set_size = config.d1_set_size
         self.max_batch_size = max(1, int(max_batch_size))
+        self.token_budget = token_budget
         bos = getattr(tokenizer, "bos_token", None)
         self.bos = bos if isinstance(bos, str) else ""
         self.state_style, self.system, self.lead = (
@@ -169,9 +173,13 @@ class SystemOne(SystemOneApi):
                 row["req_idx"] = req_idx
             packed.extend(rows)
 
-        packed.sort(key=lambda row: (bool(row["media"]), len(row["ids"])))
-        for start in range(0, len(packed), self.max_batch_size):
-            rows = packed[start : start + self.max_batch_size]
+        for indices in batch_indices(
+            [len(row["ids"]) for row in packed],
+            self.token_budget,
+            max_batch_size=self.max_batch_size,
+            pad_to_multiple=8,
+        ):
+            rows = [packed[i] for i in indices]
             hidden = self.model.d1_hidden_batch(
                 [(r["ids"], r["state_len"], r["question"], r["media"]) for r in rows]
             )
@@ -250,8 +258,8 @@ class SystemOne(SystemOneApi):
 
     def _read_batch(self, rows, hidden):
         """Read every answer slot with one matmul per shared option table."""
-        out = [[[] for _ in row["group"]] for row in rows]
-        codes = []
+        out = [[None] * len(row["group"]) for row in rows]
+        tables = {}
         for b, row in enumerate(rows):
             for j, (q, slots) in enumerate(zip(row["group"], row["ends"])):
                 if isinstance(q, Read):
@@ -259,30 +267,28 @@ class SystemOne(SystemOneApi):
                         q, hidden[b, : len(row["ids"])], slots, row["positions"]
                     )
                 else:
-                    for rq, at in zip(question_slots(q, self.tokenizer), slots):
-                        codes.append((b, j, rq, at, not typed(q)))
-        tables = {}
-        for i, (_, _, rq, _, _) in enumerate(codes):
-            table = readout_table(self.tokenizer, rq)
-            tables.setdefault(id(table), (table, []))[1].append(i)
+                    out[b][j] = [None] * len(slots)
+                    for slot, (rq, at) in enumerate(
+                        zip(question_slots(q, self.tokenizer), slots)
+                    ):
+                        table = readout_table(self.tokenizer, rq)
+                        tables.setdefault(id(table), (table, []))[1].append(
+                            (b, at, rq, not typed(q), out[b][j], slot)
+                        )
         embed = self.model.language_model.model.embed_tokens
         scores = []
-        for (tokens, forms, _), indices in tables.values():
-            b_idx = mx.array([codes[i][0] for i in indices])
-            t_idx = mx.array([codes[i][3] for i in indices])
+        for (tokens, forms, _), slots in tables.values():
+            b_idx = mx.array([slot[0] for slot in slots])
+            t_idx = mx.array([slot[1] for slot in slots])
             logits = hidden[b_idx, t_idx] @ embed(mx.array(tokens)).T
-            scores.append((indices, forms, logits.astype(mx.float32)))
+            scores.append((slots, forms, logits.astype(mx.float32)))
         mx.eval([logits for _, _, logits in scores])
-        slot_probs = [None] * len(codes)
-        for indices, forms, logits in scores:
+        for slots, forms, logits in scores:
             best = np.array(logits)[:, forms].max(-1)
-            for i, values in zip(indices, best.tolist()):
-                _, _, rq, _, tempered = codes[i]
-                slot_probs[i] = probabilities(
+            for (_, _, rq, tempered, own, slot), values in zip(slots, best.tolist()):
+                own[slot] = probabilities(
                     rq, values, self.calibration if tempered else None
                 )
-        for (b, j, _, _, _), probs in zip(codes, slot_probs):
-            out[b][j].append(probs)
         for b, row in enumerate(rows):
             for j, q in enumerate(row["group"]):
                 if isinstance(q, Read):

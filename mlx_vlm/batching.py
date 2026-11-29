@@ -1,12 +1,46 @@
 # Copyright © 2026 Neywa Labs Inc.
 
-"""Array padding shared by inference and training."""
+"""Length grouping and array padding for batched inputs."""
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
 
 import numpy as np
+
+
+def batch_indices(
+    lengths: Sequence[int],
+    token_budget: int,
+    *,
+    max_batch_size: int | None = None,
+    prefix_length: int = 0,
+    pad_to_multiple: int = 1,
+) -> Iterator[list[int]]:
+    """Group rows longest first under a padded-token budget and optional row cap.
+
+    No row is padded past twice its length before alignment. A shared prefix
+    counts against the budget but not that length ratio. Oversized rows run alone.
+    """
+    if token_budget < 1 or pad_to_multiple < 1:
+        raise ValueError("Token budget and padding multiple must be positive.")
+    if max_batch_size is not None and max_batch_size < 1:
+        raise ValueError("Batch size must be positive.")
+    order = sorted(range(len(lengths)), key=lambda i: -lengths[i])
+    limit = len(order) if max_batch_size is None else max_batch_size
+    start = 0
+    while start < len(order):
+        longest, size = lengths[order[start]], 1
+        width = ((longest + pad_to_multiple - 1) // pad_to_multiple) * pad_to_multiple
+        while (
+            start + size < len(order)
+            and size < limit
+            and (size + 1) * (prefix_length + width) <= token_budget
+            and 2 * lengths[order[start + size]] >= longest
+        ):
+            size += 1
+        yield order[start : start + size]
+        start += size
 
 
 def pad_arrays(

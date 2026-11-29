@@ -747,6 +747,36 @@ def test_system_one_batch_matches_single_requests(
     assert tiny_model.system_one_batch([]) == []
 
 
+@pytest.mark.parametrize("token_budget,max_batch_size", [(64, 64), (65536, 2)])
+def test_system_one_batch_bounds_padding_and_restores_order(
+    tiny_model, monkeypatch, token_budget, max_batch_size
+):
+    forward = tiny_model.d1_hidden_batch
+    batches = []
+
+    def record(rows):
+        batches.append([len(row[0]) for row in rows])
+        return forward(rows)
+
+    monkeypatch.setattr(tiny_model, "d1_hidden_batch", record)
+    monkeypatch.setattr(tiny_model.engine, "max_batch_size", max_batch_size)
+    monkeypatch.setattr(tiny_model.engine, "token_budget", token_budget)
+    questions = {"refund": QUESTIONS["refund"]}
+    requests = [
+        (state, questions) for state in (TICKET, "Short.", TICKET * 10, "x", TICKET)
+    ]
+    batched = tiny_model.system_one_batch(requests)
+    assert len(batches) > 1
+    assert sum(map(len, batches)) == len(requests)
+    for lengths in batches:
+        assert len(lengths) <= max_batch_size
+        if len(lengths) > 1:
+            assert ((max(lengths) + 7) // 8) * 8 * len(lengths) <= token_budget
+            assert min(lengths) * 2 >= max(lengths)
+    singles = [tiny_model.system_one(*request) for request in requests]
+    assert_nested_close(batched, singles)
+
+
 @pytest.mark.parametrize("sandwich", [False, True])
 def test_chunked_sliding_attention_matches_dense(tiny_model, monkeypatch, sandwich):
     from mlx_vlm.models.cache import create_causal_mask

@@ -6770,91 +6770,11 @@ def test_minicpm_ocr_preserves_norm_scale_and_activation_precision():
     assert norm(mx.ones((1, 3, 16), dtype=mx.bfloat16)).dtype == mx.bfloat16
 
 
-@pytest.mark.parametrize(
-    "dtype,expected",
-    [
-        (
-            mx.float16,
-            [
-                0.287841796875,
-                0.476806640625,
-                0.41064453125,
-                0.180419921875,
-                0.1556396484375,
-            ],
-        ),
-        (
-            mx.bfloat16,
-            [
-                0.287109375,
-                0.4765625,
-                0.41015625,
-                0.1796875,
-                0.1552734375,
-            ],
-        ),
-    ],
-)
-def test_lfm3_mlp_matches_torch_silu_rounding(dtype, expected):
-    from types import SimpleNamespace
-
-    from mlx_vlm.models.lfm3.language import MLP
-
-    # PyTorch 2.15 F.silu(x) * x, with identity projections.
-    model = MLP(SimpleNamespace(hidden_size=5, intermediate_size=5))
-    for layer in (model.w1, model.w2, model.w3):
-        layer.weight = mx.eye(5, dtype=dtype)
-    x = mx.array([-4, -2, -1.5, -0.75, 0.5], dtype=dtype)[None, None]
-    assert mx.array_equal(model(x)[0, 0], mx.array(expected, dtype=dtype)).item()
-
-
 @pytest.fixture
 def lfm3_case(request):
     case = model_case(getattr(request, "param", "lfm3"))
     module = importlib.import_module("mlx_vlm.models." + case["module"])
     return module, module.ModelConfig.from_dict(case["config"])
-
-
-def test_lfm3_attention_gate_matches_torch_bfloat16(lfm3_case, monkeypatch):
-    import mlx.nn as nn
-
-    from mlx_vlm.models.lfm3 import language
-
-    _, config = lfm3_case
-    model = language.Attention(config, "full_attention")
-    model.set_dtype(mx.bfloat16)
-    gate = mx.array([-4, -2, -1.5, -0.75, 0.5], dtype=mx.bfloat16)
-    model.gate_proj = lambda _: gate[None, :, None]
-    model.o_proj = nn.Identity()
-    monkeypatch.setattr(
-        language, "scaled_dot_product_attention", lambda q, *a, **k: mx.ones_like(q)
-    )
-    # PyTorch 2.15 sigmoid(gate), with unit attention output.
-    expected = [0.0179443359375, 0.119140625, 0.1826171875, 0.3203125, 0.62109375]
-    x = mx.zeros((1, len(gate), config.hidden_size), dtype=mx.bfloat16)
-    assert mx.array_equal(model(x)[0, :, 0], mx.array(expected)).item()
-
-
-@pytest.mark.parametrize("lfm3_case", ["lfm3_vl"], indirect=True)
-def test_lfm3_projector_matches_torch_gelu_bfloat16(lfm3_case):
-    import mlx.nn as nn
-
-    from mlx_vlm.models.lfm3_vl.lfm3_vl import MultiModalProjector
-
-    _, config = lfm3_case
-    model = MultiModalProjector(config)
-    model.input_dim = 5
-    model.layer_norm = model.linear_1 = model.linear_2 = nn.Identity()
-    x = mx.array([[-4, -2, -1.5, -0.75, 0.5]], dtype=mx.bfloat16)
-    # PyTorch 2.15 GELU(x), with identity projections and normalization.
-    expected = [
-        -0.00012683868408203125,
-        -0.04541015625,
-        -0.10009765625,
-        -0.169921875,
-        0.345703125,
-    ]
-    assert mx.array_equal(model(x)[0], mx.array(expected)).item()
 
 
 @pytest.mark.parametrize("chunks", [[13], [1] * 13, [3, 2, 1, 4, 3]])

@@ -6,7 +6,6 @@
 import mlx.core as mx
 import mlx.nn as nn
 
-from ..activations import swiglu
 from ..base import (
     LanguageModelOutput,
     chunked_attention,
@@ -104,9 +103,7 @@ class Attention(nn.Module):
             )
         )
         out = out.transpose(0, 2, 1, 3)
-        gate = self.gate_proj(x)
-        gate = mx.sigmoid(gate.astype(mx.float32)).astype(gate.dtype)
-        out = out * gate[..., None]
+        out = out * mx.sigmoid(self.gate_proj(x))[..., None]
         return self.o_proj(out.reshape(batch, length, -1))
 
 
@@ -118,7 +115,7 @@ class MLP(nn.Module):
         self.w2 = nn.Linear(config.intermediate_size, config.hidden_size, bias=False)
 
     def __call__(self, x):
-        return self.w2(swiglu(self.w1(x), self.w3(x), upcast=True))
+        return self.w2(nn.silu(self.w1(x)) * self.w3(x))
 
 
 class DecoderLayer(nn.Module):

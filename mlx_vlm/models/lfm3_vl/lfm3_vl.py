@@ -30,8 +30,7 @@ class MultiModalProjector(nn.Module):
 
     def __call__(self, x):
         x = self.layer_norm(x).reshape(-1, self.input_dim)
-        x = self.linear_1(x)
-        return self.linear_2(nn.gelu(x.astype(mx.float32)).astype(x.dtype))
+        return self.linear_2(nn.gelu(self.linear_1(x)))
 
 
 class Model(nn.Module):

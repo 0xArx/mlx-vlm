@@ -17,6 +17,7 @@ import mlx.core as mx
 import numpy as np
 import requests
 
+from ...batching import pad_arrays
 from ..cache import create_causal_mask
 from ..lfm3_vl.lfm3_vl import Model as Lfm3VlModel
 from .api import SCORE_READOUT, SystemOneApi
@@ -456,14 +457,13 @@ class D1:
         window = int(self.config.text_config.sliding_window)
         pad_id = int(getattr(self.config, "pad_token_id", 0) or 0)
 
-        bsz = len(rows)
         lengths = [len(ids) for ids, _, _, _ in rows]
-        max_len = max(lengths)
-        pad_len = ((max_len + 7) // 8) * 8 if bsz > 1 and max_len % 8 != 0 else max_len
-
-        tok_np = np.full((bsz, pad_len), pad_id, dtype=np.int32)
-        for b, (ids, _, _, _) in enumerate(rows):
-            tok_np[b, : lengths[b]] = ids
+        tok_np = pad_arrays(
+            [np.asarray(ids, dtype=np.int32) for ids, _, _, _ in rows],
+            padding_value=pad_id,
+            pad_to_multiple=8 if len(rows) > 1 else 1,
+        )
+        pad_len = tok_np.shape[1]
         h = backbone.embed_tokens(mx.array(tok_np))
 
         for b, (ids, _, _, media) in enumerate(rows):
@@ -476,9 +476,11 @@ class D1:
                     )
                 h[b, mx.array(at)] = features.astype(h.dtype)
 
-        groups = np.zeros((bsz, pad_len), dtype=np.int32)
-        for b, (_, _, question, _) in enumerate(rows):
-            groups[b, : lengths[b]] = question
+        groups = pad_arrays(
+            [np.asarray(question, dtype=np.int32) for _, _, question, _ in rows],
+            min_length=pad_len,
+            max_length=pad_len,
+        )
         masks = set_masks(
             pad_len, [r[1] for r in rows], groups, window, lengths=lengths
         )

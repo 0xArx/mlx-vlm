@@ -3256,6 +3256,155 @@ def test_dense_model(name):
     ModelChecks().forward_cache(model, config["vocab_size"])
 
 
+@pytest.fixture
+def omoikane_model():
+    from mlx_vlm.models import omoikane
+
+    mx.random.seed(42)
+    model = omoikane.Model(omoikane.ModelConfig.from_dict(DATA["dense"]["omoikane"]))
+    model.eval()
+    return model
+
+
+def test_omoikane_padding_and_cached_decode(omoikane_model):
+    model = omoikane_model
+    ids = mx.array([[3, 7, 12]])
+    mask = mx.array([[0, 0, 1, 1, 1], [1, 1, 1, 0, 0]])
+    padded = mx.array([[2, 2, 3, 7, 12], [3, 7, 12, 2, 2]])
+    expected = model(ids).logits[0]
+    cache = model.make_cache()
+    for prompt_cache in (None, cache):
+        logits = model(padded, mask=mask, cache=prompt_cache).logits
+        for actual in (logits[0, 2:], logits[1, :3]):
+            assert mx.allclose(actual, expected, atol=1e-4).item()
+    # Subsequent decode has no caller-supplied mask.
+    next_logits = model(mx.array([[8], [8]]), cache=cache).logits[:, -1]
+    expected = model(mx.array([[3, 7, 12, 8]])).logits[:, -1]
+    assert mx.allclose(next_logits, expected, atol=1e-4).item()
+
+
+@pytest.mark.parametrize("scheme", ["uniform", "turboquant"])
+def test_omoikane_quantized_generation_preserves_latent_cache(omoikane_model, scheme):
+    from mlx_vlm.generate.ar import generate_step
+    from mlx_vlm.models.cache import BatchKVCache
+
+    model = omoikane_model
+    batch_cache = _make_cache(
+        model.language_model, [2, 0], kv_bits=4, kv_quant_scheme=scheme
+    )
+    assert isinstance(batch_cache[1], BatchKVCache)
+    padded = mx.array([[2, 2, 3, 7], [5, 6, 3, 7]])
+    batched = model(padded, cache=batch_cache).logits[0, -1]
+    unpadded = mx.array([[3, 7]])
+    assert mx.allclose(batched, model(unpadded).logits[0, -1], atol=1e-4).item()
+
+    def tokens(ids, mask, **kwargs):
+        return [
+            token
+            for token, _ in generate_step(
+                ids,
+                model,
+                None,
+                mask,
+                temperature=0,
+                max_tokens=3,
+                prefill_step_size=1,
+                **kwargs,
+            )
+        ]
+
+    baseline = tokens(unpadded, None)
+    cache = model.make_cache()
+    assert (
+        tokens(
+            padded[:1],
+            mx.array([[0, 0, 1, 1]]),
+            prompt_cache=cache,
+            kv_bits=4,
+            kv_quant_scheme=scheme,
+            quantized_kv_start=0,
+        )
+        == baseline
+    )
+    assert isinstance(cache[1], KVCache)
+
+
+def test_omoikane_moe_defaults_and_top1():
+    from mlx_vlm.models.omoikane import ModelConfig
+    from mlx_vlm.models.omoikane.language import OmoikaneMoEGate
+
+    config = ModelConfig()
+    assert config.moe_config["n_routed_experts"] == 16
+    assert config.moe_config["moe_intermediate_size"] == 96
+    assert config.moe_config["group_limited_routing"] == {"n_group": 4, "topk_group": 2}
+    assert ModelConfig(moe_config={}).moe_config == {}
+
+    for normalize, expected in ((True, 3.0), (False, 1.5)):
+        config = ModelConfig(
+            hidden_size=8,
+            moe_config={
+                "n_routed_experts": 4,
+                "num_experts_per_tok": 1,
+                "norm_topk_prob": normalize,
+                "group_limited_routing": {"n_group": 4, "topk_group": 1},
+                "routed_scaling_factor": 3.0,
+            },
+        )
+        gate = OmoikaneMoEGate(config)
+        _, weights = gate(mx.ones((1, 1, 8)))
+        assert weights.item() == expected
+
+
+def test_omoikane_training_checkpoint_layout():
+    from mlx_vlm.models import omoikane
+
+    config = omoikane.ModelConfig.from_dict(copy.deepcopy(DATA["dense"]["omoikane"]))
+    mx.random.seed(3)
+    model = omoikane.Model(config)
+    model.eval()
+    params = {
+        k.removeprefix("language_model."): mx.random.normal(v.shape) * 0.1
+        for k, v in tree_flatten(model.parameters())
+    }
+    model.load_weights([(f"language_model.{k}", v) for k, v in params.items()])
+    mla = config.mla_config
+
+    # The training checkpoint stacks gate|up per expert, keeps kv_b_proj whole,
+    # stores convolutions as [channels, 1, kernel], and the MTP module as the
+    # layer after the last.
+    hub = {}
+    for k, v in params.items():
+        if "conv1d.weight" in k:
+            hub[k] = v.moveaxis(1, 2)
+        elif ".switch_mlp.gate_proj." in k:
+            prefix = k.split(".switch_mlp.")[0]
+            up = params[k.replace(".gate_proj.", ".up_proj.")]
+            hub[f"{prefix}.experts.gate_up_proj"] = mx.concatenate([v, up], axis=1)
+        elif ".switch_mlp.down_proj." in k:
+            hub[f"{k.split('.switch_mlp.')[0]}.experts.down_proj"] = v
+        elif k.endswith(".self_attn.embed_q.weight"):
+            prefix = k.removesuffix("embed_q.weight")
+            kv_b = mx.concatenate(
+                [v.swapaxes(-1, -2), params[f"{prefix}unembed_out.weight"]], axis=1
+            )
+            hub[f"{prefix}kv_b_proj.weight"] = kv_b.reshape(-1, mla["kv_lora_rank"])
+        elif ".switch_mlp.up_proj." not in k and "unembed_out" not in k:
+            hub[k] = v
+    mtp = f"model.layers.{config.num_hidden_layers}"
+    hub[f"{mtp}.eh_proj.weight"] = mx.zeros((64, 128))
+    hub["lm_head.weight"] = mx.zeros((128, 64))
+
+    once = model.sanitize(dict(hub))
+    assert set(once) == {f"language_model.{k}" for k in params}
+    twice = model.sanitize(dict(once))
+    assert all(mx.array_equal(once[k], twice[k]).item() for k in once)
+
+    ids = mx.array([[1, 5, 9, 13, 2]])
+    loaded = omoikane.Model(config)
+    loaded.load_weights(list(once.items()), strict=True)
+    assert mx.allclose(loaded(ids).logits, model(ids).logits).item()
+
+
 def tiny_config(family, profile=None, **overrides):
     """Build a fresh tiny config, optionally selecting a named test profile."""
     case = TINY_MODELS[family]
@@ -8451,6 +8600,122 @@ class TestGraniteDocling:
             mx.array([[True, True], [True, False]]),
         )
         assert route.shape == (2,) and route.dtype == mx.bool_
+
+    @pytest.mark.parametrize("fine", [False, True])
+    def test_auto_fine_route_encodes_once_and_fits_the_prompt(self, fine):
+        model = self._model(use_fine_route=True, router=True)
+        pixel_values = mx.random.normal((1, 2, 3, 16, 16))
+        options = {"pixel_attention_mask": mx.array([[True, True]])}
+        ids = self._prompt(4, 2)
+        mask = mx.ones(ids.shape, dtype=mx.int32)
+        encode = type(model.vision_model).encode
+        logit = mx.array([8.0 if fine else -8.0])
+        with (
+            patch.object(type(model.density_router), "__call__", return_value=logit),
+            patch.object(
+                type(model.vision_model), "encode", autospec=True, side_effect=encode
+            ) as encoder,
+        ):
+            kwargs = {**options, "auto_fine_route": mx.array([True])}
+            routed_ids, routed_mask = model.resolve_generation_inputs(
+                ids, pixel_values, mask, kwargs
+            )
+            routed = model.get_input_embeddings(
+                routed_ids, pixel_values=pixel_values, **kwargs
+            )
+            # The router decision and the image tokens come from one encoder pass.
+            assert encoder.call_count == 1
+
+        # The inputs are those of the path the router chose.
+        tokens_per_tile = 16 if fine else 4
+        expected_ids = self._prompt(tokens_per_tile, 2)
+        assert routed_ids.tolist() == expected_ids.tolist()
+        assert routed_mask.shape == expected_ids.shape
+        assert "auto_fine_route" not in kwargs
+        assert ("tile_fine_mask" in kwargs) == fine
+        fixed = {**options, "tile_fine_mask": mx.array([True])} if fine else options
+        expected = model.get_input_embeddings(
+            expected_ids, pixel_values=pixel_values, **fixed
+        )
+        for key in ("inputs_embeds", "deepstack_visual_embeds"):
+            assert mx.allclose(getattr(routed, key), getattr(expected, key), atol=1e-6)
+
+    @pytest.mark.parametrize("routes", [[True, False], [False, True]])
+    def test_auto_routes_pages_independently(self, routes):
+        model = self._model(use_fine_route=True, router=True)
+        pixels = mx.random.normal((1, 3, 3, 16, 16))
+        ids = self._prompt(4, 3)
+        page_sizes = [1, 2]
+        options = {
+            "auto_fine_route": mx.array([True]),
+            "image_tiles_per_page": mx.array(page_sizes),
+        }
+        logits = mx.array([8.0 if fine else -8.0 for fine in routes])
+        encode = type(model.vision_model).encode
+        with (
+            patch.object(
+                type(model.density_router), "__call__", return_value=logits
+            ) as router,
+            patch.object(
+                type(model.vision_model), "encode", autospec=True, side_effect=encode
+            ) as encoder,
+        ):
+            for cached in (False, True):
+                kwargs = dict(options)
+                if cached:
+                    kwargs["cached_image_features"] = features
+                routed_ids, _ = model.resolve_generation_inputs(
+                    ids, pixels, None, kwargs
+                )
+                features = kwargs["cached_image_features"]
+                routed = model.get_input_embeddings(
+                    routed_ids, pixel_values=pixels, **kwargs
+                )
+            assert encoder.call_count == router.call_count == 1
+            assert router.call_args.args[-1] == page_sizes
+
+        expected_pages = [
+            model.encode_images(
+                page, **({"tile_fine_mask": mx.array([True])} if fine else {})
+            )
+            for page, fine in zip((pixels[:, :1], pixels[:, 1:]), routes)
+        ]
+        positions = np.flatnonzero(np.asarray(routed_ids[0]) == self.IMAGE_TOKEN)
+        counts = [
+            len(span)
+            for span in np.split(positions, np.flatnonzero(np.diff(positions) > 1) + 1)
+        ]
+        assert counts == [
+            16 if fine else 4 for fine in (routes[0], routes[1], routes[1])
+        ]
+        for index, key in enumerate(("inputs_embeds", "deepstack_visual_embeds")):
+            expected = mx.concatenate([page[index] for page in expected_pages])
+            assert mx.allclose(
+                getattr(routed, key)[0, mx.array(positions)], expected, atol=1e-6
+            )
+
+    def test_auto_fine_route_is_resolved_before_the_embeddings(self):
+        model = self._model(use_fine_route=True, router=True)
+        pixel_values = mx.random.normal((1, 1, 3, 16, 16))
+        with pytest.raises(ValueError, match="generate and stream_generate"):
+            model.get_input_embeddings(
+                self._prompt(4, 1),
+                pixel_values=pixel_values,
+                auto_fine_route=mx.array([True]),
+            )
+        with pytest.raises(ValueError, match="no density router"):
+            self._model(use_fine_route=True).resolve_generation_inputs(
+                self._prompt(4, 1),
+                pixel_values,
+                None,
+                {"auto_fine_route": mx.array([True])},
+            )
+        # Without the setting, the prompt and the options stay as they are.
+        ids, kwargs = self._prompt(4, 1), {}
+        same_ids, mask = model.resolve_generation_inputs(
+            ids, pixel_values, None, kwargs
+        )
+        assert same_ids is ids and mask is None and kwargs == {}
 
     def test_router_needs_the_fine_route(self):
         with pytest.raises(ValueError, match="use_fine_route"):

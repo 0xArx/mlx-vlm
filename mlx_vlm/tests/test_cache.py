@@ -1567,6 +1567,20 @@ class TestVisionFeatureCache:
             mx.zeros((1, 2, 3, 8, 8)), tile_fine_mask=mx.array([True]), max_tokens=8
         )
 
+    def test_routed_key_includes_valid_tiles_and_page_boundaries(self):
+        pixels = mx.zeros((1, 3, 3, 8, 8))
+
+        def key(mask, pages):
+            return processed_image_key(
+                pixels,
+                auto_fine_route=mx.array([True]),
+                pixel_attention_mask=mx.array([mask]),
+                image_tiles_per_page=mx.array(pages),
+            )
+
+        assert key([1, 1, 0], [2]) != key([0, 1, 1], [2])
+        assert key([1, 1, 1], [2, 1]) != key([1, 1, 1], [1, 2])
+
     def test_processed_key_handles_ragged_image_batches(self):
         images = [mx.zeros((4, 3)), mx.ones((16, 3))]
         key = processed_image_key(images)
@@ -4701,6 +4715,33 @@ def test_inkling2_padded_batch_decode_and_extract(family):
         atol=2e-5,
         rtol=2e-5,
     )
+
+
+@parametrize("max_size", [None, 4])
+def test_attention_sink_cache_safetensors_metadata_roundtrip(tmp_path, max_size):
+    cache = C.AttentionSinkKVCache(max_size=max_size)
+    keys = mx.arange(7).reshape(1, 1, 7, 1)
+    cache.update_and_fetch(keys, -keys)
+    path = str(tmp_path / "cache.safetensors")
+    mx.save_safetensors(
+        path,
+        dict(zip(("keys", "values"), cache.state)),
+        dict(tree_flatten(cache.meta_state)),
+    )
+    tensors, metadata = mx.load(path, return_metadata=True)
+    state = (tensors["keys"], tensors["values"])
+    restored = C.AttentionSinkKVCache.from_state(state, (metadata["0"], metadata["1"]))
+    legacy = C.AttentionSinkKVCache.from_state(state, (max_size, 7))
+    for candidate in (restored, legacy):
+        assert candidate.max_size == max_size
+        assert candidate.offset == 7
+        for actual, expected in zip(candidate.state, cache.state):
+            np.testing.assert_array_equal(actual, expected)
+
+    new_key = mx.array([[[[7]]]])
+    expected = cache.update_and_fetch(new_key, -new_key)
+    for actual, output in zip(restored.update_and_fetch(new_key, -new_key), expected):
+        np.testing.assert_array_equal(actual, output)
 
 
 @parametrize("prefix_len", [3, 4, 5, 11])

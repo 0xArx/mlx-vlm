@@ -8920,9 +8920,8 @@ def test_mistral_contrastive_patch_unfold_order(mistral_contrastive_model):
         ("mxfp8", 8, 32),
     ],
 )
-@pytest.mark.parametrize("split_projections", [False, True])
 def test_mistral_contrastive_checkpoint_roundtrip(
-    tmp_path, mistral_contrastive_model, mode, bits, group_size, split_projections
+    tmp_path, mistral_contrastive_model, mode, bits, group_size
 ):
     from mlx_vlm.quant_utils import quantize_model
 
@@ -8937,29 +8936,14 @@ def test_mistral_contrastive_checkpoint_roundtrip(
     if mode:
         model, config = quantize_model(model, config, group_size, bits, mode=mode)
         assert isinstance(
-            model.text_model.layers[0].self_attn.qkv_proj, nn.QuantizedLinear
+            model.text_model.layers[0].self_attn.q_proj, nn.QuantizedLinear
         )
-        assert isinstance(model.vision_model.layers[0].self_attn.qkv_proj, nn.Linear)
-        assert isinstance(model.temporal_encoder.blocks[0].qkv_proj, nn.Linear)
+        assert isinstance(model.vision_model.layers[0].self_attn.q_proj, nn.Linear)
+        assert isinstance(model.temporal_encoder.blocks[0].q_proj, nn.Linear)
         assert isinstance(model.text_model.text_projection, nn.Linear)
-    weights = dict(tree_flatten(model.parameters()))
-    if split_projections:
-        for key in list(weights):
-            module, _, suffix = key.rpartition(".")
-            prefix, _, name = module.rpartition(".")
-            parts = {
-                "qkv_proj": ("q_proj", "k_proj", "v_proj"),
-                "gate_up_proj": ("gate_proj", "up_proj"),
-            }.get(name)
-            if parts:
-                for part, value in zip(parts, mx.split(weights.pop(key), len(parts))):
-                    weights[f"{prefix}.{part}.{suffix}"] = value
-        merged = model.sanitize(weights)
-        repeated = model.sanitize(merged)
-        for key, expected in tree_flatten(model.parameters()):
-            np.testing.assert_array_equal(merged[key], expected)
-            np.testing.assert_array_equal(repeated[key], expected)
-    mx.save_safetensors(str(tmp_path / "model.safetensors"), weights)
+    mx.save_safetensors(
+        str(tmp_path / "model.safetensors"), dict(tree_flatten(model.parameters()))
+    )
     (tmp_path / "config.json").write_text(json.dumps(config))
     restored = embedding_loader.load_embedding_model(tmp_path)
     ids = mx.array([[1, 7, 2]])
@@ -8968,45 +8952,3 @@ def test_mistral_contrastive_checkpoint_roundtrip(
     np.testing.assert_array_equal(
         restored.get_image_features(pixels), model.get_image_features(pixels)
     )
-
-
-@pytest.mark.parametrize("conflicting", [False, True])
-def test_mistral_contrastive_invalid_projection_weights(
-    mistral_contrastive_model, conflicting
-):
-    prefix = "text_model.layers.0.self_attn."
-    names = ("q_proj", "k_proj", "v_proj", "qkv_proj") if conflicting else ("q_proj",)
-    weights = {f"{prefix}{name}.weight": mx.zeros((64, 64)) for name in names}
-    with pytest.raises(ValueError, match="Incomplete or conflicting projection"):
-        mistral_contrastive_model.sanitize(weights)
-
-
-@pytest.mark.parametrize(
-    "module,parts",
-    [
-        ("self_attn.qkv_proj", ("q_proj", "k_proj", "v_proj")),
-        ("mlp.gate_up_proj", ("gate_proj", "up_proj")),
-    ],
-)
-def test_mistral_contrastive_projection_quantization_overrides(
-    tmp_path, mistral_contrastive_model, module, parts
-):
-    model = mistral_contrastive_model
-    path = f"text_model.layers.0.{module}"
-    prefix = path.rpartition(".")[0]
-    settings = dict(group_size=32, bits=4, mode="affine")
-    nn.quantize(model, **settings, class_predicate=lambda name, _: name == path)
-    weights = dict(tree_flatten(model.parameters()))
-    for key in list(weights):
-        if key.startswith(path + "."):
-            suffix = key.rpartition(".")[2]
-            for part, value in zip(parts, mx.split(weights.pop(key), len(parts))):
-                weights[f"{prefix}.{part}.{suffix}"] = value
-    config = asdict(model.config)
-    config["quantization"] = dict(group_size=64, bits=8, mode="affine")
-    config["quantization"].update({f"{prefix}.{part}": settings for part in parts})
-    mx.save_safetensors(str(tmp_path / "model.safetensors"), weights)
-    (tmp_path / "config.json").write_text(json.dumps(config))
-    restored = embedding_loader.load_embedding_model(tmp_path)
-    ids = mx.array([[1, 7, 2]])
-    np.testing.assert_array_equal(restored(ids).text_embeds, model(ids).text_embeds)

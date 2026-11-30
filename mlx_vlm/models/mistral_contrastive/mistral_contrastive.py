@@ -76,12 +76,12 @@ class RMSNorm(nn.Module):
 class MLP(nn.Module):
     def __init__(self, dim, hidden_dim):
         super().__init__()
-        self.gate_up_proj = nn.Linear(dim, 2 * hidden_dim, bias=False)
+        self.gate_proj = nn.Linear(dim, hidden_dim, bias=False)
+        self.up_proj = nn.Linear(dim, hidden_dim, bias=False)
         self.down_proj = nn.Linear(hidden_dim, dim, bias=False)
 
     def __call__(self, x):
-        gate, up = mx.split(self.gate_up_proj(x), 2, axis=-1)
-        return self.down_proj(swiglu(gate, up))
+        return self.down_proj(swiglu(self.gate_proj(x), self.up_proj(x)))
 
 
 class Attention(nn.Module):
@@ -89,14 +89,18 @@ class Attention(nn.Module):
         super().__init__()
         self.n_heads = n_heads
         self.head_dim = head_dim
-        self.qkv_proj = nn.Linear(dim, 3 * n_heads * head_dim, bias=False)
+        self.q_proj = nn.Linear(dim, n_heads * head_dim, bias=False)
+        self.k_proj = nn.Linear(dim, n_heads * head_dim, bias=False)
+        self.v_proj = nn.Linear(dim, n_heads * head_dim, bias=False)
         self.o_proj = nn.Linear(n_heads * head_dim, dim, bias=False)
 
     def __call__(self, x, position_embeddings, mask=None):
         b, length, _ = x.shape
         q, k, v = [
-            value.reshape(b, length, self.n_heads, self.head_dim).transpose(0, 2, 1, 3)
-            for value in mx.split(self.qkv_proj(x), 3, axis=-1)
+            proj(x)
+            .reshape(b, length, self.n_heads, self.head_dim)
+            .transpose(0, 2, 1, 3)
+            for proj in (self.q_proj, self.k_proj, self.v_proj)
         ]
         q, k = apply_rotary_pos_emb_even_odd(q, k, *position_embeddings)
         out = mx.fast.scaled_dot_product_attention(
@@ -263,7 +267,9 @@ class TemporalBlock(nn.Module):
         self.head_dim = dim // heads
         self.norm1 = nn.LayerNorm(dim)
         self.norm2 = nn.LayerNorm(dim)
-        self.qkv_proj = nn.Linear(dim, 3 * dim)
+        self.q_proj = nn.Linear(dim, dim)
+        self.k_proj = nn.Linear(dim, dim)
+        self.v_proj = nn.Linear(dim, dim)
         self.out_proj = nn.Linear(dim, dim)
         self.mlp = TemporalMLP(dim, int(dim * ratio))
 
@@ -271,8 +277,10 @@ class TemporalBlock(nn.Module):
         b, length, dim = x.shape
         h = self.norm1(x)
         q, k, v = [
-            value.reshape(b, length, self.n_heads, self.head_dim).transpose(0, 2, 1, 3)
-            for value in mx.split(self.qkv_proj(h), 3, axis=-1)
+            proj(h)
+            .reshape(b, length, self.n_heads, self.head_dim)
+            .transpose(0, 2, 1, 3)
+            for proj in (self.q_proj, self.k_proj, self.v_proj)
         ]
         q, k = _temporal_rotary(q, cos, sin), _temporal_rotary(k, cos, sin)
         attn = mx.fast.scaled_dot_product_attention(q, k, v, scale=self.head_dim**-0.5)
@@ -402,36 +410,11 @@ class Model(nn.Module):
         return output
 
     def sanitize(self, weights):
-        weights = dict(weights)
         key = "vision_model.patch_conv.weight"
         if key in weights and weights[key].shape[1] == self.config.num_channels:
+            weights = dict(weights)
             weights[key] = weights[key].transpose(0, 2, 3, 1)
-        for key in list(weights):
-            module, _, suffix = key.rpartition(".")
-            prefix, _, name = module.rpartition(".")
-            if name == "q_proj":
-                fused, parts = "qkv_proj", ("q_proj", "k_proj", "v_proj")
-            elif name == "gate_proj":
-                fused, parts = "gate_up_proj", ("gate_proj", "up_proj")
-            else:
-                continue
-            target = f"{prefix}.{fused}.{suffix}"
-            sources = [f"{prefix}.{part}.{suffix}" for part in parts]
-            if target in weights or not all(source in weights for source in sources):
-                raise ValueError(f"Incomplete or conflicting projection weights: {key}")
-            weights[target] = mx.concatenate(
-                [weights.pop(source) for source in sources]
-            )
         return weights
-
-    @staticmethod
-    def quantization_path_aliases(path):
-        prefix, _, name = path.rpartition(".")
-        parts = {
-            "qkv_proj": ("q_proj", "k_proj", "v_proj"),
-            "gate_up_proj": ("gate_proj", "up_proj"),
-        }.get(name, ())
-        return tuple(f"{prefix}.{part}" for part in parts)
 
     @staticmethod
     def cast_predicate(path):

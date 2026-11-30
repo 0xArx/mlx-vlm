@@ -48,7 +48,7 @@ The quantization predicate compresses the text embedding table and text transfor
 
 ## Validation
 
-The port follows Mistral's adjacent-pair 1D/2D RoPE, channel-first patch-unfold ordering, EOS text pooling, max image pooling, and rotate-half 3D temporal RoPE. Small randomly initialized FP32 models matched the reference CPU implementation across text, images, and video with maximum absolute errors below `1.8e-7`. The three default OpenCV resize modes matched reference pixels exactly on the sample images.
+The port follows Mistral's adjacent-pair 1D/2D RoPE, channel-first patch-unfold ordering, EOS text pooling, max image pooling, and rotate-half 3D temporal RoPE. Small randomly initialized FP32 models matched the reference CPU implementation across text, images, and video with maximum absolute errors below `2.1e-7`. The three default OpenCV resize modes matched reference pixels exactly on the sample images.
 
 Full-checkpoint checks used eight English/French/Polish/Chinese texts, two different-size reference images, and one 16-frame reference video at 224 pixels. Every export reloaded and produced finite unit-length FP32 embeddings. All three English retrieval examples retained their expected top match. The minimum text-embedding cosine similarities against the source FP32 implementation were:
 
@@ -63,6 +63,6 @@ Full-checkpoint checks used eight English/French/Polish/Chinese texts, two diffe
 | NVFP4 | 0.9525 |
 | MXFP8 | 0.9990 |
 
-The unquantized visual paths have minimum image/video agreement of 0.9964/0.9993 against the FP32 reference. All 319 unquantized tensors in each quantized export (and all 418 tensors in BF16) match source values and dtypes exactly after the convolution-layout mapping. These are numerical parity and smoke checks, not retrieval benchmark scores, long-context validation, or high-resolution evaluation. Lower-bit text drift can affect ranking on larger candidate sets.
+The unquantized visual paths have minimum image/video agreement of 0.9958/0.9994 against the FP32 reference. All 319 unquantized tensors in each quantized export (and all 418 tensors in BF16) match source values and dtypes exactly after the convolution-layout mapping. These are numerical parity and smoke checks, not retrieval benchmark scores, long-context validation, or high-resolution evaluation. Lower-bit text drift can affect ranking on larger candidate sets.
 
 Validated with MLX 0.32.5, Transformers 5.23.0, and PyTorch 2.15.0 for the reference only. Source: [Mistral AI implementation](https://huggingface.co/mistralai/Mistral-Multimodal-Embed-1B/tree/4d0e936674cff0439f1727058fcf98fc15066090), licensed under [Apache-2.0](https://huggingface.co/mistralai/Mistral-Multimodal-Embed-1B/blob/4d0e936674cff0439f1727058fcf98fc15066090/LICENSE).

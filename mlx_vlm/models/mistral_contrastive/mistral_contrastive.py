@@ -7,6 +7,7 @@ import mlx.core as mx
 import mlx.nn as nn
 
 from ..pooling import EmbeddingOutput, normalize_embeddings
+from ..rope_utils import apply_rotary_pos_emb_even_odd
 from .config import ModelConfig
 
 
@@ -24,16 +25,12 @@ def _spatial_angles(dim, height, width, theta):
     )
 
 
-def _rotary(x, angles):
-    # Adjacent complex pairs for the text and image towers.
-    shape = x.shape
-    pairs = x.astype(mx.float32).reshape(*shape[:-1], -1, 2)
-    cos, sin = mx.cos(angles)[None, None], mx.sin(angles)[None, None]
-    real, imag = pairs[..., 0], pairs[..., 1]
-    return (
-        mx.stack([real * cos - imag * sin, real * sin + imag * cos], -1)
-        .reshape(shape)
-        .astype(x.dtype)
+def _rotary_cos_sin(angles, batch_size):
+    # Duplicate the half-width table to declare the full rotary dimension.
+    shape = (batch_size, angles.shape[0], 2 * angles.shape[1])
+    return tuple(
+        mx.broadcast_to(mx.concatenate([value, value], axis=-1)[None], shape)
+        for value in (mx.cos(angles), mx.sin(angles))
     )
 
 
@@ -99,7 +96,7 @@ class Attention(nn.Module):
         self.v_proj = nn.Linear(dim, n_heads * head_dim, bias=False)
         self.o_proj = nn.Linear(n_heads * head_dim, dim, bias=False)
 
-    def __call__(self, x, angles, mask=None):
+    def __call__(self, x, position_embeddings, mask=None):
         b, length, _ = x.shape
         q, k, v = [
             proj(x)
@@ -107,7 +104,7 @@ class Attention(nn.Module):
             .transpose(0, 2, 1, 3)
             for proj in (self.q_proj, self.k_proj, self.v_proj)
         ]
-        q, k = _rotary(q, angles), _rotary(k, angles)
+        q, k = apply_rotary_pos_emb_even_odd(q, k, *position_embeddings)
         out = mx.fast.scaled_dot_product_attention(
             q, k, v, scale=self.head_dim**-0.5, mask=mask
         )
@@ -122,8 +119,8 @@ class TransformerBlock(nn.Module):
         self.post_attention_layernorm = RMSNorm(dim, eps)
         self.mlp = MLP(dim, hidden_dim)
 
-    def __call__(self, x, angles, mask=None):
-        x = x + self.self_attn(self.input_layernorm(x), angles, mask)
+    def __call__(self, x, position_embeddings, mask=None):
+        x = x + self.self_attn(self.input_layernorm(x), position_embeddings, mask)
         return x + self.mlp(self.post_attention_layernorm(x))
 
 
@@ -160,6 +157,7 @@ class TextModel(nn.Module):
             / self.config.text_head_dim
         )
         angles = mx.arange(length, dtype=mx.float32)[:, None] * freqs[None]
+        position_embeddings = _rotary_cos_sin(angles, b)
         mask = "causal"
         if attention_mask is not None:
             causal = mx.arange(length)[:, None] >= mx.arange(length)[None, :]
@@ -167,7 +165,7 @@ class TextModel(nn.Module):
                 mx.bool_
             )
         for layer in self.layers:
-            x = layer(x, angles, mask)
+            x = layer(x, position_embeddings, mask)
         x = self.norm(x)
         pooled = x[mx.arange(b), mx.argmax(matches.astype(mx.int32), axis=-1)]
         embeds = self.text_projection(pooled)
@@ -240,8 +238,9 @@ class VisionEncoder(nn.Module):
         angles = _spatial_angles(
             self.config.vision_head_dim, height, width, self.config.vision_rope_theta
         )
+        position_embeddings = _rotary_cos_sin(angles, b)
         for layer in self.layers:
-            x = layer(x, angles)
+            x = layer(x, position_embeddings)
         x = self.patch_merger(self.pre_mm_projector_norm(x), height, width)
         s = self.config.spatial_merge_size
         return x, height // s, width // s

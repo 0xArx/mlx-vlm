@@ -32,7 +32,7 @@ video_embeds = model.get_video_features(inputs["video_pixel_values"])
 
 Each clip must have a consistent frame size. `get_video_features` accepts `(B, T, 3, H, W)` or a list of `(T, 3, H, W)` clips; clips may differ in length or resolution. Video uses the learned temporal encoder with 3D RoPE, not frame-embedding averaging. The forward method accepts text plus images or text plus videos and returns normalized embeddings and scaled similarity logits; it also accepts any single modality.
 
-The embedding loader and `/v1/embeddings` support text and image requests. The server uses the shared `prepare_inputs()` helper and model forward call, with no chat prompt for dual encoders. Use the Python API for video.
+The embedding loader and `/v1/embeddings` support text and image requests. The server uses the shared `prepare_inputs()` helper and model forward call, with no chat prompt for dual encoders. Image requests run in chunks of up to 16, preserving mixed text/image ordering; models without independent encoders retain single-image processing. Use the Python API for video.
 
 ## Conversion
 
@@ -44,7 +44,7 @@ python -m mlx_vlm convert \
   -q --q-mode affine --q-bits 4 --q-group-size 64
 ```
 
-The quantization predicate compresses the text embedding table and text transformer linear layers. Both visual towers, normalization parameters, and final embedding projections remain floating point; `logit_scale` stays FP32. Supported exports are BF16, affine 4/5/6/8-bit (group 64), MXFP4 (group 32), NVFP4 (group 16), and MXFP8 (group 32). Each quant is converted directly from the source BF16 weights.
+The quantization predicate compresses the text embedding table and text transformer linear layers. Both visual towers, normalization parameters, and final embedding projections remain floating point; `logit_scale` stays FP32. Supported exports are BF16, affine 4/5/6/8-bit (group 64), MXFP4 (group 32), NVFP4 (group 16), and MXFP8 (group 32). Each quant is converted directly from the source BF16 weights. The runtime fuses Q/K/V and gate/up projections, uses the shared compiled SwiGLU, and keeps RMSNorm accumulation in the native kernel. Both separate and fused projection checkpoints load directly, including packed quantized weights and matching per-module quantization overrides; existing exports do not need reconversion.
 
 ## Validation
 
@@ -55,14 +55,14 @@ Full-checkpoint checks used eight English/French/Polish/Chinese texts, two diffe
 | Export | Minimum text cosine |
 | --- | ---: |
 | BF16 | 0.9999 |
-| 4-bit | 0.9759 |
-| 5-bit | 0.9959 |
+| 4-bit | 0.9743 |
+| 5-bit | 0.9958 |
 | 6-bit | 0.9991 |
-| 8-bit | 0.9996 |
+| 8-bit | 0.9995 |
 | MXFP4 | 0.9711 |
-| NVFP4 | 0.9525 |
+| NVFP4 | 0.9524 |
 | MXFP8 | 0.9990 |
 
-The unquantized visual paths have minimum image/video agreement of 0.9958/0.9994 against the FP32 reference. All 319 unquantized tensors in each quantized export (and all 418 tensors in BF16) match source values and dtypes exactly after the convolution-layout mapping. These are numerical parity and smoke checks, not retrieval benchmark scores, long-context validation, or high-resolution evaluation. Lower-bit text drift can affect ranking on larger candidate sets.
+Fused quantized matrix multiplication changes text rounding slightly: minimum cosine against the preceding runtime stayed above 0.9998 on these inputs. BF16 text, image, and video outputs were unchanged. The unquantized visual paths have minimum image/video agreement of 0.9958/0.9994 against the FP32 reference. In the published checkpoints, all 319 unquantized tensors in each quantized export (and all 418 tensors in BF16) match source values and dtypes exactly after the convolution-layout mapping. These are numerical parity and smoke checks, not retrieval benchmark scores, long-context validation, or high-resolution evaluation. Lower-bit text drift can affect ranking on larger candidate sets.
 
 Validated with MLX 0.32.5, Transformers 5.23.0, and PyTorch 2.15.0 for the reference only. Source: [Mistral AI implementation](https://huggingface.co/mistralai/Mistral-Multimodal-Embed-1B/tree/4d0e936674cff0439f1727058fcf98fc15066090), licensed under [Apache-2.0](https://huggingface.co/mistralai/Mistral-Multimodal-Embed-1B/blob/4d0e936674cff0439f1727058fcf98fc15066090/LICENSE).

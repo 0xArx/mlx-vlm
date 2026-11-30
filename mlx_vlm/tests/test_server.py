@@ -12115,7 +12115,20 @@ def test_image_embedding_forward(monkeypatch, tmp_path, dual_encoder, output_kin
 
 @pytest.mark.parametrize("dual_encoder", [False, True])
 @pytest.mark.parametrize("encoding", ["float", "base64"])
-def test_image_embedding_batches(client, monkeypatch, tmp_path, dual_encoder, encoding):
+@pytest.mark.parametrize(
+    "batch_size,expected_batches",
+    [(None, [16, 1]), (1, [1] * 17), (4, [4, 4, 4, 4, 1]), (32, [17])],
+)
+def test_image_embedding_batches(
+    client, monkeypatch, tmp_path, dual_encoder, encoding, batch_size, expected_batches
+):
+    monkeypatch.setattr(server.runtime, "config", RuntimeConfig())
+    if batch_size is not None:
+        response = client.patch(
+            "/v1/settings", json={"embedding_image_batch_size": batch_size}
+        )
+        assert response.status_code == 200
+        assert response.json()["applied"] == {"embedding_image_batch_size": batch_size}
     inputs, expected = [], []
     for index in range(17):
         path = tmp_path / f"{index}.png"
@@ -12147,6 +12160,8 @@ def test_image_embedding_batches(client, monkeypatch, tmp_path, dual_encoder, en
     processor.image_processor = object()
 
     def forward(**kwargs):
+        # A live change during inference applies to the next request.
+        server.runtime.config.apply_changes({"embedding_image_batch_size": 2})
         values = mx.stack([image[0, 0, 0] for image in kwargs["pixel_values"]])[:, None]
         return NS(image_embeds=values, text_embeds=None)
 
@@ -12174,5 +12189,78 @@ def test_image_embedding_batches(client, monkeypatch, tmp_path, dual_encoder, en
     assert [item["index"] for item in result["data"]] == list(range(len(expected)))
     tokens = 10 + (0 if dual_encoder else 3 * 17)
     assert result["usage"] == dict(prompt_tokens=tokens, total_tokens=tokens)
-    assert batches == ([16, 1] if dual_encoder else [1] * 17)
+    assert batches == (expected_batches if dual_encoder else [1] * 17)
     assert model.call_count == len(batches)
+
+
+@pytest.mark.parametrize("value", [0, -1, True, 1.5, None, "bad"])
+def test_invalid_embedding_image_batch_size(client, monkeypatch, value):
+    monkeypatch.setattr(server.runtime, "config", RuntimeConfig())
+    before = client.get("/v1/settings").json()
+    response = client.patch("/v1/settings", json={"embedding_image_batch_size": value})
+    assert response.status_code == 200
+    body = response.json()
+    assert body["applied"] == {}
+    assert body["rejected"][0]["name"] == "embedding_image_batch_size"
+    assert body["current"] == before["current"]
+    assert body["fingerprint"] == before["fingerprint"]
+    assert body["reload_kinds"] == []
+
+
+def test_live_embedding_image_batch_size(settings_client, monkeypatch):
+    client, generators = settings_client
+    monkeypatch.setenv("MLX_VLM_EMBEDDING_IMAGE_BATCH_SIZE", "4")
+    monkeypatch.setattr(server.runtime, "config", RuntimeConfig.from_env())
+    loaded = server.get_cached_model("demo")
+    before = client.get("/v1/settings").json()
+    assert before["current"]["embedding_image_batch_size"] == 4
+    body = client.patch("/v1/settings", json={"embedding_image_batch_size": 32}).json()
+    assert body["applied"] == {"embedding_image_batch_size": 32}
+    assert body["rejected"] == [] and body["reload_kinds"] == []
+    assert body["fingerprint"] == before["fingerprint"]
+    assert server.get_cached_model("demo") == loaded
+    assert len(generators) == 1 and not generators[0].stopped
+    restored = client.patch("/v1/settings", json={"op": "replace", "values": {}}).json()
+    assert restored["current"] == before["current"]
+
+
+@pytest.mark.parametrize("value", ["0", "-1", "1.5", "bad"])
+def test_invalid_embedding_image_batch_size_environment(monkeypatch, value):
+    monkeypatch.setenv("MLX_VLM_EMBEDDING_IMAGE_BATCH_SIZE", value)
+    with pytest.raises(ValueError):
+        RuntimeConfig.from_env()
+
+
+@pytest.mark.parametrize(
+    "environment,option,expected",
+    [
+        (None, None, 16),
+        ("4", None, 4),
+        ("4", "32", 32),
+        (None, "0", None),
+        (None, "-1", None),
+        (None, "1.5", None),
+    ],
+)
+def test_embedding_image_batch_size_cli(monkeypatch, environment, option, expected):
+    monkeypatch.setattr(server.runtime, "config", RuntimeConfig())
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["mlx_vlm.server"]
+        + ([] if option is None else ["--embedding-image-batch-size", option]),
+    )
+    with patch.dict(os.environ), patch.object(cli.uvicorn, "run") as run:
+        os.environ.pop("MLX_VLM_EMBEDDING_IMAGE_BATCH_SIZE", None)
+        if environment is not None:
+            os.environ["MLX_VLM_EMBEDDING_IMAGE_BATCH_SIZE"] = environment
+        if expected is None:
+            with pytest.raises(SystemExit) as exc:
+                cli.main()
+            assert exc.value.code == 2
+            run.assert_not_called()
+        else:
+            cli.main()
+            assert os.environ["MLX_VLM_EMBEDDING_IMAGE_BATCH_SIZE"] == str(expected)
+            assert server.runtime.config.embedding_image_batch_size == expected
+            run.assert_called_once()

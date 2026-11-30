@@ -32,7 +32,7 @@ video_embeds = model.get_video_features(inputs["video_pixel_values"])
 
 Each clip must have a consistent frame size. `get_video_features` accepts `(B, T, 3, H, W)` or a list of `(T, 3, H, W)` clips; clips may differ in length or resolution. Video uses the learned temporal encoder with 3D RoPE, not frame-embedding averaging. The forward method accepts text plus images or text plus videos and returns normalized embeddings and scaled similarity logits; it also accepts any single modality.
 
-The embedding loader and `/v1/embeddings` support text and image requests. The server uses the shared `prepare_inputs()` helper and model forward call, with no chat prompt for dual encoders. Image requests run in chunks of up to 16, preserving mixed text/image ordering; models without independent encoders retain single-image processing. Use the Python API for video.
+The embedding loader and `/v1/embeddings` support text and image requests. The server uses the shared `prepare_inputs()` helper and model forward call, with no chat prompt for dual encoders. Image requests run in chunks of up to 16 by default; configure a positive batch size with `--embedding-image-batch-size`, `MLX_VLM_EMBEDDING_IMAGE_BATCH_SIZE`, or the live `embedding_image_batch_size` setting. Mixed text/image ordering is preserved; models without independent encoders retain single-image processing. Use the Python API for video.
 
 ## Conversion
 

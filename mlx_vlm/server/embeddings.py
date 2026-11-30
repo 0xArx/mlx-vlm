@@ -17,7 +17,6 @@ from .runtime import runtime
 logger = logging.getLogger(__name__)
 
 InputItem = Union[str, Dict[str, Any]]
-_IMAGE_BATCH_SIZE = 16
 
 
 class EmbeddingsRequest(BaseModel):
@@ -129,6 +128,7 @@ def _embed_images(model, processor, image_urls: List[str]):
 
 
 def _embed_items(model, processor, items: List[Tuple[str, str]]):
+    batch_size = runtime.config.embedding_image_batch_size
     vectors: List[Any] = [None] * len(items)
     prompt_tokens = 0
     images = []
@@ -139,8 +139,8 @@ def _embed_items(model, processor, items: List[Tuple[str, str]]):
             batch, tokens = _embed(model, processor, [value])
             vectors[index] = batch[0]
             prompt_tokens += tokens
-    for start in range(0, len(images), _IMAGE_BATCH_SIZE):
-        chunk = images[start : start + _IMAGE_BATCH_SIZE]
+    for start in range(0, len(images), batch_size):
+        chunk = images[start : start + batch_size]
         batch, tokens = _embed_images(model, processor, [value for _, value in chunk])
         for (index, _), vector in zip(chunk, batch):
             vectors[index] = vector

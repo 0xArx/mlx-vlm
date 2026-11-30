@@ -90,19 +90,10 @@ def _embed_image(model, processor, image_url: str):
     if getattr(processor, "image_processor", None) is None:
         raise ValueError("The loaded embedding model does not support image inputs.")
     image = load_image(image_url)
-    if getattr(model, "is_dual_encoder", False):
-        inputs = processor(images=[image], return_tensors="np")
-        pixels = inputs["pixel_values"]
-        pixels = (
-            [mx.array(value) for value in pixels]
-            if isinstance(pixels, (list, tuple))
-            else mx.array(pixels)
-        )
-        embeds = model.get_image_features(pixels)
-        mx.eval(embeds)
-        return embeds[0].tolist(), 0
-    messages = [{"role": "user", "content": [{"type": "image"}]}]
-    prompt = get_chat_template(processor, messages, add_generation_prompt=True)
+    prompt = None
+    if not getattr(model, "is_dual_encoder", False):
+        messages = [{"role": "user", "content": [{"type": "image"}]}]
+        prompt = get_chat_template(processor, messages, add_generation_prompt=True)
     image_token_index = getattr(
         getattr(model, "config", None), "image_token_index", None
     )
@@ -115,7 +106,9 @@ def _embed_image(model, processor, image_url: str):
     if inputs.get("pixel_values") is None:
         raise ValueError("The loaded embedding model does not support image inputs.")
     out = model(**inputs)
-    embeds = getattr(out, "text_embeds", None)
+    embeds = getattr(out, "image_embeds", None)
+    if embeds is None:
+        embeds = getattr(out, "text_embeds", None)
     if embeds is None:
         raise ValueError("The loaded embedding model does not support image inputs.")
     mx.eval(embeds)

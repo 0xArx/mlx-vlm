@@ -12055,20 +12055,55 @@ def test_responses_emit_real_prefill_progress_before_first_token(client):
     assert events[-1]["response"]["usage"]["output_tokens"] == 1
 
 
-def test_dual_encoder_image_embedding_skips_chat_template(monkeypatch):
-    pixels = np.zeros((3, 28, 56), dtype=np.float32)
-    model = NS(
-        is_dual_encoder=True, get_image_features=lambda values: mx.array([[0.6, 0.8]])
-    )
-    processor = Mock(return_value={"pixel_values": [pixels]})
+@pytest.mark.parametrize("dual_encoder", [False, True])
+@pytest.mark.parametrize("output_kind", ["image", "text", "both"])
+def test_image_embedding_forward(monkeypatch, tmp_path, dual_encoder, output_kind):
+    image_path = tmp_path / "image.png"
+    Image.new("RGB", (56, 28)).save(image_path)
+    pixels = mx.zeros((3, 28, 56))
+    expected = mx.array([[0.6, 0.8]])
+    output = NS(text_embeds=mx.array([[0.8, 0.6]]))
+    if output_kind == "text":
+        output.image_embeds = None
+        output.text_embeds = expected
+    else:
+        output.image_embeds = expected
+        if output_kind == "image":
+            output.text_embeds = None
+    model = Mock(spec=["config"], return_value=output)
+    model.config = NS(image_token_index=10)
+    if dual_encoder:
+        model.is_dual_encoder = True
+
+    def processor(text, images, return_tensors, **kwargs):
+        assert text == (None if dual_encoder else "<image>")
+        assert len(images) == 1 and images[0].size == (56, 28)
+        assert return_tensors == "mlx"
+        inputs = {"pixel_values": [pixels]}
+        if text is not None:
+            inputs.update(
+                input_ids=np.array([[1, 10, 2, 0]]),
+                attention_mask=np.array([[1, 1, 1, 0]]),
+            )
+        return inputs
+
     processor.image_processor = object()
-    monkeypatch.setattr(embeddings, "load_image", lambda _: "image")
-    monkeypatch.setattr(
-        embeddings,
-        "get_chat_template",
-        lambda *a, **k: pytest.fail("dual encoders have no chat template"),
-    )
-    vector, tokens = embeddings._embed_image(model, processor, "image.png")
+    template = Mock(return_value="<image>")
+    monkeypatch.setattr(embeddings, "get_chat_template", template)
+    vector, tokens = embeddings._embed_image(model, processor, str(image_path))
     np.testing.assert_allclose(vector, [0.6, 0.8])
-    assert tokens == 0
-    processor.assert_called_once_with(images=["image"], return_tensors="np")
+    assert tokens == (0 if dual_encoder else 3)
+    model.assert_called_once()
+    inputs = model.call_args.kwargs
+    assert inputs["pixel_values"][0] is pixels
+    if dual_encoder:
+        template.assert_not_called()
+        assert "input_ids" not in inputs and inputs["attention_mask"] is None
+    else:
+        template.assert_called_once_with(
+            processor,
+            [{"role": "user", "content": [{"type": "image"}]}],
+            add_generation_prompt=True,
+        )
+        assert inputs["input_ids"].tolist() == [[1, 10, 2, 0]]
+        assert inputs["attention_mask"].tolist() == [[1, 1, 1, 0]]

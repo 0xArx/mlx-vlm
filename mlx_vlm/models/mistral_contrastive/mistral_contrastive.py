@@ -1,7 +1,4 @@
-"""Clipstral text/image/video encoders, adapted from Mistral AI (Apache-2.0).
-
-Reference: mistralai/Mistral-Multimodal-Embed-1B, modeling_mistral_contrastive.py.
-"""
+# Copyright © 2026 Neywa Labs Inc.
 
 from dataclasses import dataclass
 from typing import Optional

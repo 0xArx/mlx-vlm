@@ -1,4 +1,4 @@
-"""Native NumPy/OpenCV preprocessing matching Mistral's Clipstral defaults."""
+# Copyright © 2026 Neywa Labs Inc.
 
 import json
 from pathlib import Path

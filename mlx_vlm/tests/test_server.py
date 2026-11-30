@@ -12019,3 +12019,22 @@ def test_responses_emit_real_prefill_progress_before_first_token(client):
     progress = [e for e in events if e.get("type") == "response.generation_progress"]
     assert progress[-1]["output_tokens"] == 1
     assert events[-1]["response"]["usage"]["output_tokens"] == 1
+
+
+def test_dual_encoder_image_embedding_skips_chat_template(monkeypatch):
+    pixels = np.zeros((3, 28, 56), dtype=np.float32)
+    model = NS(
+        is_dual_encoder=True, get_image_features=lambda values: mx.array([[0.6, 0.8]])
+    )
+    processor = Mock(return_value={"pixel_values": [pixels]})
+    processor.image_processor = object()
+    monkeypatch.setattr(embeddings, "load_image", lambda _: "image")
+    monkeypatch.setattr(
+        embeddings,
+        "get_chat_template",
+        lambda *a, **k: pytest.fail("dual encoders have no chat template"),
+    )
+    vector, tokens = embeddings._embed_image(model, processor, "image.png")
+    np.testing.assert_allclose(vector, [0.6, 0.8])
+    assert tokens == 0
+    processor.assert_called_once_with(images=["image"], return_tensors="np")

@@ -8490,3 +8490,136 @@ class TestGraniteDocling:
             assert once[name].shape == value.shape, name
             assert np.array_equal(np.array(twice[name]), np.array(once[name])), name
         model.load_weights(list(once.items()), strict=True)
+
+
+@pytest.fixture
+def mistral_contrastive_model():
+    from mlx_vlm.models.mistral_contrastive import Model, ModelConfig
+
+    mx.random.seed(42)
+    return Model(
+        ModelConfig(
+            text_vocab_size=64,
+            text_dim=64,
+            text_head_dim=16,
+            text_num_attention_heads=4,
+            text_num_hidden_layers=2,
+            text_intermediate_size=128,
+            vision_dim=64,
+            vision_head_dim=16,
+            vision_num_attention_heads=4,
+            vision_num_hidden_layers=2,
+            vision_intermediate_size=128,
+            temporal_num_attention_heads=4,
+            temporal_num_hidden_layers=2,
+            projection_dim=32,
+        )
+    )
+
+
+def test_mistral_contrastive_eos_pooling_and_padding(mistral_contrastive_model):
+    model = mistral_contrastive_model
+    solo = model(mx.array([[1, 7, 2]])).text_embeds
+    # Padding and tokens after the first EOS must not affect causal EOS pooling.
+    ids = mx.array([[1, 7, 2, 0, 0], [1, 7, 2, 9, 2]])
+    batch = model(
+        ids, attention_mask=mx.array([[1, 1, 1, 0, 0], [1, 1, 1, 1, 1]])
+    ).text_embeds
+    np.testing.assert_allclose(batch, mx.repeat(solo, 2, axis=0), atol=1e-5)
+    raw = model.get_text_features(ids, normalize=False)
+    np.testing.assert_allclose(
+        batch, raw / mx.linalg.norm(raw, axis=-1, keepdims=True), atol=1e-5
+    )
+    with pytest.raises(ValueError, match="eos_token_id"):
+        model(mx.array([[1, 3, 4]]))
+
+
+def test_mistral_contrastive_images_video_and_logits(mistral_contrastive_model):
+    model = mistral_contrastive_model
+    images = [
+        mx.random.normal((3, 56, 84)),
+        mx.random.normal((3, 84, 56)),
+        mx.random.normal((3, 56, 84)),
+    ]
+    batch = model.get_image_features(images)
+    single = mx.concatenate([model.get_image_features(image[None]) for image in images])
+    np.testing.assert_allclose(batch, single, atol=1e-5)
+    clips = [mx.stack([images[0], images[2]]), images[1][None]]
+    video = model.get_video_features(clips)
+    assert video.shape == (2, 32) and video.dtype == mx.float32
+    np.testing.assert_allclose(mx.linalg.norm(video, axis=-1), [1, 1], atol=1e-5)
+    for key, values in [("pixel_values", images), ("video_pixel_values", clips)]:
+        output = model(mx.array([[1, 2]]), **{key: values})
+        visual = output.image_embeds if key == "pixel_values" else output.video_embeds
+        np.testing.assert_allclose(
+            output.logits_per_text,
+            mx.exp(model.logit_scale) * output.text_embeds @ visual.T,
+            atol=1e-5,
+        )
+    with pytest.raises(ValueError, match="multiples"):
+        model.get_image_features(mx.zeros((1, 3, 28, 30)))
+    with pytest.raises(ValueError, match="T > 0"):
+        model.get_video_features([mx.zeros((0, 3, 28, 28))])
+
+
+def test_mistral_contrastive_patch_unfold_order(mistral_contrastive_model):
+    merger = mistral_contrastive_model.vision_model.patch_merger
+    image = np.arange(4 * 6 * 64, dtype=np.float32).reshape(4, 6, 64)
+    # Independently enumerate channel-first 2x2 windows as torch.unfold does.
+    windows = np.stack(
+        [
+            image[y : y + 2, x : x + 2].transpose(2, 0, 1).reshape(-1)
+            for y in range(0, 4, 2)
+            for x in range(0, 6, 2)
+        ]
+    )
+    expected = windows @ np.array(merger.merging_layer.weight).T
+    actual = merger(mx.array(image.reshape(1, -1, 64)), 4, 6)
+    np.testing.assert_allclose(actual[0], expected, atol=1e-3, rtol=1e-5)
+
+
+@pytest.mark.parametrize(
+    "mode,bits,group_size",
+    [
+        (None, None, None),
+        ("affine", 4, 64),
+        ("affine", 5, 64),
+        ("affine", 6, 64),
+        ("affine", 8, 64),
+        ("mxfp4", 4, 32),
+        ("nvfp4", 4, 16),
+        ("mxfp8", 8, 32),
+    ],
+)
+def test_mistral_contrastive_checkpoint_roundtrip(
+    tmp_path, mistral_contrastive_model, mode, bits, group_size
+):
+    from mlx_vlm.quant_utils import quantize_model
+
+    model = mistral_contrastive_model
+    config = asdict(model.config)
+    weights = dict(tree_flatten(model.parameters()))
+    key = "vision_model.patch_conv.weight"
+    source = {**weights, key: weights[key].transpose(0, 3, 1, 2)}
+    once = model.sanitize(source)
+    np.testing.assert_array_equal(once[key], weights[key])
+    np.testing.assert_array_equal(model.sanitize(once)[key], weights[key])
+    if mode:
+        model, config = quantize_model(model, config, group_size, bits, mode=mode)
+        assert isinstance(
+            model.text_model.layers[0].self_attn.q_proj, nn.QuantizedLinear
+        )
+        assert isinstance(model.vision_model.layers[0].self_attn.q_proj, nn.Linear)
+        assert isinstance(model.temporal_encoder.blocks[0].q_proj, nn.Linear)
+        assert isinstance(model.text_model.text_projection, nn.Linear)
+    mx.save_safetensors(
+        str(tmp_path / "model.safetensors"), dict(tree_flatten(model.parameters()))
+    )
+    (tmp_path / "config.json").write_text(json.dumps(config))
+    restored = embedding_loader.load_embedding_model(tmp_path)
+    ids = mx.array([[1, 7, 2]])
+    np.testing.assert_array_equal(restored(ids).text_embeds, model(ids).text_embeds)
+    pixels = mx.zeros((1, 3, 28, 28))
+    np.testing.assert_array_equal(
+        restored.get_image_features(pixels), model.get_image_features(pixels)
+    )

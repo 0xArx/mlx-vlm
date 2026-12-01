@@ -923,6 +923,9 @@ def test_speculative_row_resume_preserves_state_and_other_requests(
 
 
 def mtp_resume_case(family, *, shared=False):
+    if family == "granite":
+        target, draft = granite_docling_target_and_drafter()
+        return target.language_model, draft
     if family != "gemma":
         target, config = language(family, inference=True)
         return target, mtp_drafter(family, config)
@@ -1140,7 +1143,7 @@ def test_mtp_ragged_acceptance_respects_remaining_token_budgets(monkeypatch):
         generator.close()
 
 
-@parametrize("family", ["qwen", "glm", "deepseek", "gemma", "ling"])
+@parametrize("family", ["qwen", "glm", "deepseek", "gemma", "ling", "granite"])
 @parametrize("pause_after", [1, 8])
 @parametrize("sampling", [False, True, "positioned"])
 @parametrize("phased", [False, True])
@@ -1212,7 +1215,7 @@ def test_mtp_shared_resume_preserves_rows(
             saved = deepcopy(state.rows[0].state)
             row = state.rows[0]
             assert row.draft is not draft
-            if family != "gemma" and pause_after == 1:
+            if family not in ("gemma", "granite") and pause_after == 1:
                 position = row.draft._next_position
                 if isinstance(position, mx.array):
                     position = position.item()
@@ -5771,6 +5774,42 @@ def test_granite_docling_mtp_batch_rows_match_single_rows():
     assert len(drafter._sequences) == 1
 
 
+def test_granite_docling_ragged_verification_matches_independent_requests():
+    from mlx_vlm.models.cache import RaggedBatchKVCache
+
+    target, draft = granite_docling_target_and_drafter()
+    model = target.language_model
+    references = [model.make_cache() for _ in range(3)]
+    for row, length in zip(references, [3, 7, 5]):
+        mx.eval(model(mx.array([list(range(1, length + 1))]), cache=row).logits)
+    caches = [BatchKVCache.merge(list(layer)) for layer in zip(*deepcopy(references))]
+    draft.prepare_target_cache(caches)
+    assert all(isinstance(cache, RaggedBatchKVCache) for cache in caches)
+    for cache in caches:
+        cache.step = 4  # Cross an allocation boundary after ragged rollback.
+    for retained in ([1, 3, 2], [4, 1, 2], None, [0, 2, 4], [3, 4, 1]):
+        tokens = mx.random.randint(1, 30, (3, 4))
+        expected = [
+            model(tokens[i : i + 1], cache=deepcopy(row)).logits
+            for i, row in enumerate(references)
+        ]
+        transaction = start_speculative_cache(caches, 4)
+        actual = model(tokens, cache=caches).logits
+        equal(actual, mx.concatenate(expected), atol=3e-5, rtol=3e-5)
+        if retained is None:
+            transaction.abort()
+        else:
+            transaction.commit(retained)
+            for i, (row, count) in enumerate(zip(references, retained)):
+                if count:
+                    mx.eval(model(tokens[i : i + 1, :count], cache=row).logits)
+        for i, row in enumerate(references):
+            for cache, reference in zip(caches, row):
+                extracted = cache.extract(i)
+                assert extracted.offset == reference.offset
+                equal(extracted.state, reference.state, atol=3e-5, rtol=3e-5)
+
+
 def test_granite_docling_mtp_head_logits_are_not_scaled():
     target, drafter = granite_docling_target_and_drafter()
     drafter.reset(target)
@@ -5782,6 +5821,79 @@ def test_granite_docling_mtp_head_logits_are_not_scaled():
         drafter._lm_head_fn(hidden),
         lm.logits_from_hidden(hidden) * lm.logits_scaling,
     )
+
+
+@parametrize("dtype", [mx.float32, mx.bfloat16])
+@parametrize("quantized", [False, True])
+@parametrize("block_size", [2, 3, 4])
+def test_granite_docling_mtp_shared_commit_preserves_request_caches(
+    dtype, quantized, block_size
+):
+    from copy import copy
+
+    target, shared = granite_docling_target_and_drafter()
+    target.set_dtype(dtype)
+    shared.set_dtype(dtype)
+    if quantized:
+        nn.quantize(target.language_model, group_size=16, bits=4, mode="nvfp4")
+        nn.quantize(shared, group_size=16, bits=4, mode="nvfp4")
+    greedy = lambda x: mx.argmax(x, -1)
+    mx.random.seed(37)
+    tokens = mx.random.randint(0, 30, (3, 9))
+    hidden = mx.random.normal((3, 8, 32)).astype(dtype)
+    drafts, references = [], []
+    for row, padding in enumerate([0, 2, 4]):
+        pair = []
+        for _ in range(2):
+            draft = copy(shared)
+            draft.reset(target)
+            draft.prefill_from_target_hidden(
+                tokens[row : row + 1, padding:8],
+                hidden[row : row + 1, padding:],
+                tokens[row, 8].item(),
+                greedy,
+                greedy=True,
+            )
+            pair.append(draft)
+        drafts.append(pair[0])
+        references.append(pair[1])
+    for step, accepted in enumerate([[0, 1, 3], [3, 0, 2], [2, 3, 1], [0, 3, 2]]):
+        accepted = [min(n, block_size - 1) for n in accepted]
+        verify_hidden = mx.random.normal((3, 4, 32)).astype(dtype)
+        proposed = mx.random.randint(0, 30, (3, 3))
+        values = [proposed[i, :n].tolist() + [7 + i] for i, n in enumerate(accepted)]
+        if step == 3:
+            values[0] = []
+        for i, (draft, reference) in enumerate(zip(drafts, references)):
+            for item in (draft, reference):
+                item.draft_block(
+                    0, hidden[:1, :1], None, block_size, greedy, greedy=True
+                )
+            reference.accept_verified_tokens(
+                verify_hidden[i : i + 1],
+                proposed[i : i + 1],
+                accepted[i],
+                values[i],
+                greedy,
+                greedy=True,
+            )
+        shared.accept_verified_rows(
+            drafts, verify_hidden, proposed, accepted, values, greedy
+        )
+        for actual, expected in zip(drafts, references):
+            a, e = actual._sequences[0], expected._sequences[0]
+            equal(a.draft_tokens, e.draft_tokens)
+            assert a.draft_appended == e.draft_appended
+            for ac, ec in zip(a.cache, e.cache):
+                assert ac.offset == ec.offset
+                for av, ev in zip(ac.state, ec.state):
+                    assert mx.allclose(
+                        av,
+                        ev,
+                        rtol=0.03 if dtype == mx.bfloat16 else 1e-4,
+                        atol=0.03 if dtype == mx.bfloat16 else 1e-5,
+                    ).item()
+        assert drafts[0]._sequences[0].cache[0] is not drafts[1]._sequences[0].cache[0]
 
 
 def test_granite_docling_mtp_load_and_split(tmp_path):

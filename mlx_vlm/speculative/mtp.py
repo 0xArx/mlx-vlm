@@ -649,6 +649,9 @@ class MTPBatch:
         self.model = getattr(model, "language_model", model)
         self.draft = draft
         self.cache = cache
+        prepare_cache = getattr(draft, "prepare_target_cache", None)
+        if callable(prepare_cache):
+            prepare_cache(cache)
         self.sampler, self.dtype, self.greedy = sampler, dtype, greedy
         self.block_size = _dflash_block_total(draft, block_size)
         self.requested_block_size = block_size
@@ -735,6 +738,9 @@ class MTPBatch:
             raise ValueError("This model does not support continuation cache merging")
         result = copy(self)
         result.cache = caches
+        prepare_cache = getattr(self.draft, "prepare_target_cache", None)
+        if callable(prepare_cache):
+            prepare_cache(caches)
         # Transfer the row's private drafter, including its pending seed and
         # sampler state; the caller immediately removes it from this batch.
         result.rows = [self.rows[index]]
@@ -887,10 +893,12 @@ class MTPBatch:
                 list(range(len(self.rows))),
                 uniform=uniform,
             )
+            commit_rows = getattr(self.draft, "accept_verified_rows", None)
+            batch_commit = self.greedy and callable(commit_rows)
             for i, (row, count, values) in enumerate(zip(self.rows, accepted, tokens)):
                 row.rng.target_sampled(sync_draft=not self.positioned)
                 commit = getattr(row.draft, "accept_verified_tokens", None)
-                if callable(commit):
+                if callable(commit) and not batch_commit:
                     row.rng.draft_call(
                         commit,
                         verify.hidden[i : i + 1],
@@ -901,6 +909,16 @@ class MTPBatch:
                         self.dtype,
                         **_mtp_draft_kwargs(row.draft, self.greedy, self.sampler),
                     )
+            if batch_commit:
+                commit_rows(
+                    [row.draft for row in self.rows],
+                    verify.hidden,
+                    proposals,
+                    accepted,
+                    tokens,
+                    self.sampler,
+                    self.dtype,
+                )
             verify.commit(self.model, self.cache, accepted, block_size)
         except BaseException:
             if verify is not None:

@@ -44,10 +44,17 @@ class Attention(nn.Module):
         mask: Optional[mx.array] = None,
         cache: Optional[Any] = None,
     ) -> mx.array:
-        B, L, _ = x.shape
-        queries = self.q_proj(x).reshape(B, L, self.n_heads, -1).transpose(0, 2, 1, 3)
-        keys = self.k_proj(x).reshape(B, L, self.n_kv_heads, -1).transpose(0, 2, 1, 3)
-        values = self.v_proj(x).reshape(B, L, self.n_kv_heads, -1).transpose(0, 2, 1, 3)
+        return self.o_proj(
+            self._apply_attention(
+                self.q_proj(x), self.k_proj(x), self.v_proj(x), mask, cache
+            )
+        )
+
+    def _apply_attention(self, queries, keys, values, mask, cache):
+        B, L, _ = queries.shape
+        queries = queries.reshape(B, L, self.n_heads, -1).transpose(0, 2, 1, 3)
+        keys = keys.reshape(B, L, self.n_kv_heads, -1).transpose(0, 2, 1, 3)
+        values = values.reshape(B, L, self.n_kv_heads, -1).transpose(0, 2, 1, 3)
 
         if cache is not None:
             queries = self.rope(queries, offset=cache.offset)
@@ -60,7 +67,7 @@ class Attention(nn.Module):
         output = scaled_dot_product_attention(
             queries, keys, values, cache=cache, scale=self.scale, mask=mask
         )
-        return self.o_proj(output.transpose(0, 2, 1, 3).reshape(B, L, -1))
+        return output.transpose(0, 2, 1, 3).reshape(B, L, -1)
 
 
 class TransformerBlock(nn.Module):

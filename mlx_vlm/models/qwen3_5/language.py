@@ -9,6 +9,9 @@ from ...speculative.cache_state import (
     rollback_speculative_cache as rollback_cache_transaction,
 )
 from ..activations import swiglu
+from ..attention_verifier import reduce_kernel as _qwen3_5_ragged_sdpa_two_pass_2_kernel
+from ..attention_verifier import try_launch as _qwen3_5_try_launch
+from ..attention_verifier import vector_plan as _qwen3_5_sdpa_vector_plan
 from ..base import (
     LanguageModelOutput,
     cache_position_offset,
@@ -548,112 +551,6 @@ _QWEN3_5_RAGGED_SDPA_TWO_PASS_1_SOURCE = r"""
 """
 
 
-_QWEN3_5_RAGGED_SDPA_TWO_PASS_2_SOURCE = r"""
-    uint q_batch_head_idx = threadgroup_position_in_grid.y;
-    uint simd_gid = simdgroup_index_in_threadgroup;
-    uint simd_lid = thread_index_in_simdgroup;
-
-    constexpr int BN = 32;
-    constexpr int BD = 32;
-    constexpr int elem_per_thread = D_SIZE / BD;
-
-    typedef float U;
-    thread U o[elem_per_thread] = {0};
-    threadgroup U outputs[BN * BD];
-
-    const device T* part =
-        partials + int(q_batch_head_idx) * BLOCKS * D_SIZE +
-        int(simd_gid) * D_SIZE + int(simd_lid) * elem_per_thread;
-    const device float* sump = sums + int(q_batch_head_idx) * BLOCKS;
-    const device float* maxp = maxs + int(q_batch_head_idx) * BLOCKS;
-    device T* optr =
-        out + int(q_batch_head_idx) * D_SIZE + int(simd_gid) * elem_per_thread;
-
-    U sum_exp_score = 0.0;
-    U max_score = -3.4028234663852886e38f;
-
-    for (int b = 0; b < BLOCKS / BN; ++b) {
-        max_score = max(max_score, maxp[int(simd_lid) + BN * b]);
-    }
-    max_score = simd_max(max_score);
-
-    for (int b = 0; b < BLOCKS / BN; ++b) {
-        U factor = fast::exp(maxp[int(simd_lid) + BN * b] - max_score);
-        sum_exp_score += factor * sump[int(simd_lid) + BN * b];
-    }
-    sum_exp_score = simd_sum(sum_exp_score);
-
-    for (int b = 0; b < BLOCKS / BN; ++b) {
-        U factor = fast::exp(maxp[int(simd_gid)] - max_score);
-        for (int i = 0; i < elem_per_thread; i++) {
-            o[i] += factor * static_cast<U>(part[i]);
-        }
-        maxp += BN;
-        sump += BN;
-        part += BN * D_SIZE;
-    }
-
-    for (int i = 0; i < elem_per_thread; i++) {
-        outputs[simd_lid * BD + simd_gid] = o[i];
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        o[i] = simd_sum(outputs[simd_gid * BD + simd_lid]);
-        o[i] = sum_exp_score == 0 ? o[i] : (o[i] / sum_exp_score);
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-    }
-
-    if (simd_lid == 0) {
-        for (int i = 0; i < elem_per_thread; i++) {
-            optr[i] = static_cast<T>(o[i]);
-        }
-    }
-"""
-
-
-@lru_cache(maxsize=1)
-def _qwen3_5_device_arch_suffix() -> str:
-    info = mx.device_info() if hasattr(mx, "device_info") else mx.metal.device_info()
-    return str(info.get("architecture", ""))[-1:]
-
-
-def _qwen3_5_sdpa_vector_blocks(seq_len: int, gqa_factor: int) -> int:
-    devc = _qwen3_5_device_arch_suffix()
-    n_simds = gqa_factor
-    if devc == "s":
-        blocks = 64
-        if seq_len > 1024 and n_simds > 4:
-            if seq_len <= 8192:
-                blocks = 128
-            elif seq_len <= 32768:
-                blocks = 256
-            elif seq_len <= 65536:
-                blocks = 512
-            else:
-                blocks = 1024
-        return blocks
-    if devc == "d":
-        blocks = 128
-        if n_simds <= 2 and seq_len > 8192:
-            blocks = 256
-        elif n_simds >= 6:
-            if 16384 <= seq_len < 65536:
-                blocks = 512
-            elif seq_len >= 65536:
-                blocks = 1024
-        return blocks
-    if n_simds >= 4:
-        return 64
-    return 32
-
-
-def _qwen3_5_sdpa_vector_plan(seq_len: int, q_heads: int, kv_heads: int):
-    devc = _qwen3_5_device_arch_suffix()
-    if (devc in {"d", "s"} and seq_len >= 1024) or (
-        kv_heads < q_heads and seq_len >= 4096
-    ):
-        return ("two_pass", _qwen3_5_sdpa_vector_blocks(seq_len, q_heads // kv_heads))
-    return ("one_pass", 0)
-
-
 @lru_cache(maxsize=None)
 def _qwen3_5_ragged_sdpa_one_pass_kernel(dtype, d_size, v_size):
     dtype_name = {mx.bfloat16: "bf16", mx.float16: "fp16"}.get(dtype, "unk")
@@ -682,18 +579,6 @@ def _qwen3_5_ragged_sdpa_two_pass_1_kernel(dtype, d_size, v_size, blocks):
     )
 
 
-@lru_cache(maxsize=None)
-def _qwen3_5_ragged_sdpa_two_pass_2_kernel(dtype, v_size, blocks):
-    dtype_name = {mx.bfloat16: "bf16", mx.float16: "fp16"}.get(dtype, "unk")
-    return mx.fast.metal_kernel(
-        name=f"qwen3_5_ragged_sdpa_2p2_{dtype_name}_v{v_size}_b{blocks}",
-        input_names=["partials", "sums", "maxs"],
-        output_names=["out"],
-        header="#include <metal_simdgroup>\nusing namespace metal;\n",
-        source=_QWEN3_5_RAGGED_SDPA_TWO_PASS_2_SOURCE,
-    )
-
-
 @lru_cache(maxsize=128)
 def _qwen3_5_cached_i32_array(values):
     return mx.array(values, dtype=mx.int32)
@@ -712,48 +597,6 @@ def _qwen3_5_cached_sdpa_scalars(scale: float, k_size: int):
 # (BN == BD == 32): the block reduction and the threadgroup transpose index off
 # simd_gid over [0, 32), so this cannot simply be lowered without reworking them.
 _QWEN3_5_SDPA_THREADS = 1024
-
-# Metal caps threads-per-threadgroup per compiled *pipeline*, not per device --
-# a kernel holding more registers live gets a lower ceiling than the device
-# maximum. At D_SIZE == 256 the two-pass reduction keeps elem_per_thread == 8
-# floats per thread, and on applegpu_g14d (M2 Ultra) that compiles to a ceiling
-# of 896 threads, so requesting 1024 raises:
-#
-#   ValueError: Thread group size (1024) is greater than the maximum allowed
-#   threads per threadgroup (896).
-#
-# D_SIZE is what moves it: 64/96/128 launch fine on the same GPU, and the same
-# 256 launches fine on applegpu_g16s (M4 Max). Nothing in the shapes predicts
-# which parts are affected, and the error is raised lazily
-# when the command buffer is built rather than when the kernel is called, so it
-# cannot be caught around the call site. Probe each kernel signature once with a
-# forced eval, cache the verdict, and route around whichever launches this GPU
-# rejects: two-pass degrades to one-pass, one-pass degrades to the caller's
-# portable per-pad-group fallback. No-op wherever 1024 threads are legal.
-_QWEN3_5_SDPA_LAUNCHABLE = {}
-
-
-def _qwen3_5_try_launch(key, launch):
-    """Run ``launch()``, or return None if this GPU rejects that launch.
-
-    ``key`` must capture everything that determines the compiled pipeline (the
-    kernel and its template arguments), so the verdict is cached per pipeline
-    rather than per call.
-    """
-    verdict = _QWEN3_5_SDPA_LAUNCHABLE.get(key)
-    if verdict is False:
-        return None
-    try:
-        outputs = launch()
-        if verdict is None:
-            # First use of this pipeline: force it now so an illegal
-            # threadgroup surfaces here instead of at the caller's next eval.
-            mx.eval(outputs)
-            _QWEN3_5_SDPA_LAUNCHABLE[key] = True
-        return outputs
-    except ValueError:
-        _QWEN3_5_SDPA_LAUNCHABLE[key] = False
-        return None
 
 
 def _qwen3_5_ragged_decode_attention(

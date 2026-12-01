@@ -368,7 +368,12 @@ def _input_dims(module) -> int:
 
 def _exact_time_batch(linear: nn.QuantizedLinear, x: mx.array) -> mx.array:
     """Run every verifier position with the target's native batch shape."""
-    if type(linear) in (nn.QuantizedLinear, nn.QuantizedEmbedding):
+    if (
+        type(linear) in (nn.QuantizedLinear, nn.QuantizedEmbedding)
+        and x.shape[0] <= 8
+        and mx.metal.is_available()
+        and mx.default_device() == mx.gpu
+    ):
         # A leading weight dimension keeps MLX from flattening B and T into
         # one matrix. Each position uses the same B-row dispatch as decoding.
         output = mx.quantized_matmul(
@@ -382,9 +387,12 @@ def _exact_time_batch(linear: nn.QuantizedLinear, x: mx.array) -> mx.array:
             mode=linear.mode,
         ).transpose(1, 0, 2)
         return output + linear.bias if "bias" in linear else output
+    # Larger matrices can use different GEMM tiling when a weight batch axis
+    # is present. Keep the original calls for those shapes and CPU execution.
+    project = linear.as_linear if type(linear) is nn.QuantizedEmbedding else linear
     return mx.concatenate(
         [
-            linear(mx.contiguous(x[:, position : position + 1]))
+            project(mx.contiguous(x[:, position : position + 1]))
             for position in range(x.shape[1])
         ],
         axis=1,
@@ -403,9 +411,11 @@ def exact_quantized_linear(linear, x: mx.array) -> Optional[mx.array]:
         return None
     if x.shape[1] <= 1:
         return linear.as_linear(x) if embedding else linear(x)
-    from .quantized import native_affine_batch_linear
+    from .quantized import native_affine_batch_linear, native_nvfp4_singleton_block
 
-    output = native_affine_batch_linear(linear, x)
+    output = native_nvfp4_singleton_block(linear, x)
+    if output is None:
+        output = native_affine_batch_linear(linear, x)
     return _exact_time_batch(linear, x) if output is None else output
 
 

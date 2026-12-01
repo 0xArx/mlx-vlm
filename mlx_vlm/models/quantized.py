@@ -69,12 +69,12 @@ def _nvfp4_kernel():
             }
             #pragma unroll
             for (int v = 0; v < V; ++v) {
-                const device float4* xv = (const device float4*)x +
+                const device vec<T, 4>* xv = (const device vec<T, 4>*)x +
                     min(first + v, M - 1) * (K / 4) + g * 4;
                 float acc[R] = {0};
                 #pragma unroll
                 for (int j = 0; j < 4; ++j) {
-                    float4 a = xv[j];
+                    float4 a = float4(xv[j]);
                     #pragma unroll
                     for (int rr = 0; rr < R; ++rr) {
                         float4 d = decoded[rr][j];
@@ -155,6 +155,57 @@ def _affine_kernel():
         }
         """,
     )
+
+
+def native_nvfp4_singleton_block(layer, x):
+    """Share NVFP4 weights across draft positions, retaining singleton QMV math."""
+    if (
+        type(layer) not in (nn.QuantizedLinear, nn.QuantizedEmbedding)
+        or layer.training
+        or not mx.metal.is_available()
+        or mx.default_device() != mx.gpu
+        or x.ndim != 3
+        or x.shape[0] != 1
+        or not 2 <= x.shape[1] <= 8
+        or x.dtype not in (mx.bfloat16, mx.float16)
+        or layer.mode != "nvfp4"
+        or layer.bits != 4
+        or layer.group_size != 16
+        or x.shape[-1] % 512
+        or x.shape[-1] != layer.scales.shape[-1] * 16
+    ):
+        return None
+    _, length, dims = x.shape
+    outputs = layer.weight.shape[0]
+    # Keep narrow outputs on native dispatch, which can split the reduction.
+    if dims >= 16 * outputs:
+        return None
+    vectors, groups = min(length, 4), 2
+    result = _nvfp4_kernel()(
+        inputs=[x, layer.weight, layer.scales],
+        template=[
+            ("T", x.dtype),
+            ("O", x.dtype),
+            ("K", dims),
+            ("N", outputs),
+            ("M", length),
+            ("V", vectors),
+            ("SG", groups),
+            ("L", 32),
+            ("R", 1),
+            ("SINGLE", True),
+            ("QUANTIZED", True),
+        ],
+        grid=(
+            32 * ((length + vectors - 1) // vectors),
+            groups * ((outputs + groups - 1) // groups),
+            1,
+        ),
+        threadgroup=(32, groups, 1),
+        output_shapes=[(1, length, outputs)],
+        output_dtypes=[x.dtype],
+    )[0]
+    return result + layer.bias if "bias" in layer else result
 
 
 def native_affine_batch_linear(layer, x):

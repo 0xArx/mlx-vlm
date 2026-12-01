@@ -3,6 +3,7 @@ from typing import Any, Optional
 import mlx.core as mx
 import mlx.nn as nn
 
+from ..attention_verifier import decode_attention_block
 from ..base import (
     LanguageModelOutput,
     cache_position_offset,
@@ -67,6 +68,11 @@ class Attention(nn.Module):
             keys = self.rope(keys)
 
         if verify and L > 1:
+            output = decode_attention_block(
+                queries, keys, values, scale=self.scale, mask=mask
+            )
+            if output is not None:
+                return output.transpose(0, 2, 1, 3).reshape(B, L, -1)
             # Append the block once, but preserve each decode step's prefix
             # length and SDPA reduction, including ragged row masks.
             prefix = kv_sequence_length(keys) - L

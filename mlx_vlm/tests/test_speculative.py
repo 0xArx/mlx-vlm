@@ -2297,6 +2297,31 @@ def test_native_block_projection(dtype, batch, length, kind):
         equal(native_batch_linear(layer, x), expected)
 
 
+@parametrize("dtype", [mx.bfloat16, mx.float16])
+@parametrize("length", [3, 4, 8])
+@parametrize("dims,outputs", [(512, 640), (2048, 8192), (8192, 2048)])
+def test_native_nvfp4_singleton_block(dtype, length, dims, outputs):
+    from mlx_vlm.models.quantized import native_nvfp4_singleton_block
+
+    mx.random.seed(42)
+    dense = nn.Linear(dims, outputs, bias=True)
+    dense.set_dtype(dtype)
+    layer = dense.to_quantized(group_size=16, bits=4, mode="nvfp4")
+    layer.eval()
+    x = mx.random.normal((1, length, dims)).astype(dtype)
+    actual = native_nvfp4_singleton_block(layer, x)
+    if not mx.metal.is_available():
+        assert actual is None
+        return
+    assert actual is not None
+    expected = mx.concatenate(
+        [layer(mx.contiguous(x[:, i : i + 1])) for i in range(length)], axis=1
+    )
+    equal(actual, expected)
+    assert native_nvfp4_singleton_block(layer, x[:, :1]) is None
+    assert native_nvfp4_singleton_block(layer, mx.concatenate([x, x])) is None
+
+
 @parametrize(
     "family,failure",
     [

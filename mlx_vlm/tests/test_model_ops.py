@@ -22,6 +22,7 @@ from mlx.utils import tree_flatten
 import mlx_vlm.models.rope_utils as rope_utils
 from mlx_vlm.convert import _preserve_existing_deepseek_v4_quantization
 from mlx_vlm.fp8 import _dequantize_fp8_weight, _quantize_fp8_weight
+from mlx_vlm.models import attention_verifier
 from mlx_vlm.models.cache import KVCache
 from mlx_vlm.models.kernels import grid_sample
 from mlx_vlm.models.mla import max_absorbed_queries
@@ -455,9 +456,9 @@ _RAGGED_SDPA_ONLY = pytest.mark.skipif(
 @pytest.fixture
 def clear_launchability_cache():
     """The cache is process-global; keep verdicts from leaking between tests."""
-    lang._QWEN3_5_SDPA_LAUNCHABLE.clear()
+    attention_verifier.LAUNCHABLE.clear()
     yield
-    lang._QWEN3_5_SDPA_LAUNCHABLE.clear()
+    attention_verifier.LAUNCHABLE.clear()
 
 
 def two_pass_kv_len():
@@ -561,7 +562,7 @@ def test_launchable_pipelines_are_untouched(kv_len):
     # Whichever kernel this GPU ends up on -- one-pass, two-pass, or one-pass
     # after a real rejection of the two-pass reduction -- the answer must match.
     assert max_abs_diff(out, reference(queries, keys, values)) < TOLERANCE
-    assert lang._QWEN3_5_SDPA_LAUNCHABLE, "the dispatch should record what it probed"
+    assert attention_verifier.LAUNCHABLE, "the dispatch should record what it probed"
 
 
 def strided_kv_views(batch, kv_len, layout):

@@ -2448,6 +2448,30 @@ def bf16_parameters(linear):
 
 
 @parametrize("mode,bits,size", formats())
+@parametrize("batch", [1, 3, 8, 32])
+@parametrize("dtype", [mx.float32, mx.float16, mx.bfloat16])
+@parametrize("embedding", [False, True])
+def test_time_batched_quantized_projection(mode, bits, size, batch, dtype, embedding):
+    # Exercise the native small-row and matrix dispatches with a strided input.
+    mx.random.seed(2131)
+    dense = nn.Embedding(80, 512) if embedding else nn.Linear(512, 80, bias=True)
+    dense.set_dtype(dtype)
+    if embedding:
+        layer = nn.QuantizedEmbedding.from_embedding(dense, size, bits, mode=mode)
+        project = layer.as_linear
+    else:
+        layer = nn.QuantizedLinear.from_linear(dense, size, bits, mode=mode)
+        project = layer
+    layer.eval()
+    inputs = mx.random.normal((batch, 8, 512)).astype(dtype)[:, ::2]
+    expected = mx.concatenate(
+        [project(mx.contiguous(inputs[:, i : i + 1])) for i in range(4)], axis=1
+    )
+    actual = quantized.exact_quantized_linear(layer, inputs)
+    assert mx.array_equal(actual, expected)
+
+
+@parametrize("mode,bits,size", formats())
 @parametrize("batch", [1, 2, 4, 5, 8, 9, 16, 32, 64, 127])
 def test_quantized_linear_and_argmax(mode, bits, size, batch):
     mx.random.seed(100 + bits + batch)
@@ -5808,6 +5832,97 @@ def test_granite_docling_ragged_verification_matches_independent_requests():
                 extracted = cache.extract(i)
                 assert extracted.offset == reference.offset
                 equal(extracted.state, reference.state, atol=3e-5, rtol=3e-5)
+
+
+@parametrize("batch", [1, 3, 8])
+@parametrize("dtype", [mx.float32, mx.bfloat16])
+@parametrize("quantization", [None, "affine", "nvfp4"])
+@parametrize("tied", [False, True])
+def test_granite_verifier_matches_sequential_target(batch, dtype, quantization, tied):
+    from mlx_vlm.models.cache import RaggedBatchKVCache
+    from mlx_vlm.models.granite_docling.language import LanguageModel
+
+    target, _ = granite_docling_target_and_drafter()
+    model = LanguageModel(
+        replace(
+            target.config.text_config,
+            hidden_size=512,
+            intermediate_size=1024,
+            num_hidden_layers=2,
+            num_attention_heads=4,
+            num_key_value_heads=2,
+            vocab_size=640,
+            tie_word_embeddings=tied,
+        )
+    )
+    model.set_dtype(dtype)
+    if quantization:
+        nn.quantize(
+            model,
+            bits=4,
+            group_size=16 if quantization == "nvfp4" else 64,
+            mode=quantization,
+        )
+    model.eval()
+    cache = (
+        model.make_cache()
+        if batch == 1
+        else [RaggedBatchKVCache([i % 3 for i in range(batch)]) for _ in model.layers]
+    )
+    mx.eval(model(mx.random.randint(1, 40, (batch, 7)), cache=cache).logits)
+    if batch > 1:
+        for entry in cache:
+            entry.trim_right([i % 3 for i in range(batch)])
+    for retained in (None, [i % 4 + 1 for i in range(batch)]):
+        reference = deepcopy(cache)
+        inputs = mx.random.randint(1, 40, (batch, 4))
+        expected = [
+            model(
+                mx.contiguous(inputs[:, i : i + 1]), cache=reference, return_hidden=True
+            )
+            for i in range(4)
+        ]
+        hidden, shared, transaction = model.speculative_verify_hidden(inputs, cache)
+        logits = model.speculative_logits_from_hidden(hidden)
+        assert shared == {}
+        assert mx.array_equal(
+            hidden, mx.concatenate([o.hidden_states[-1] for o in expected], axis=1)
+        )
+        assert mx.array_equal(
+            logits, mx.concatenate([o.logits for o in expected], axis=1)
+        )
+        assert mx.array_equal(
+            model.speculative_argmax_from_hidden(hidden), mx.argmax(logits, -1)
+        )
+        if retained is None:
+            transaction.abort()
+        else:
+            transaction.commit(retained)
+            for i, count in enumerate(retained):
+                for actual, wanted in zip(cache, reference):
+                    if batch > 1:
+                        actual, wanted = actual.extract(i), wanted.extract(i)
+                    wanted.trim(4 - count)
+                    assert actual.offset == wanted.offset
+                    equal(actual.state, wanted.state, atol=0, rtol=0)
+
+
+def test_granite_verifier_aborts_partial_layer_updates(monkeypatch):
+    target, _ = granite_docling_target_and_drafter()
+    model = target.language_model
+    cache = model.make_cache()
+    mx.eval(model(mx.array([[1, 2, 3]]), cache=cache).logits)
+    before = deepcopy(cache)
+
+    def fail(*args, **kwargs):
+        raise RuntimeError("verification failed")
+
+    monkeypatch.setattr(model.layers[1].self_attn, "_apply_attention", fail)
+    with pytest.raises(RuntimeError, match="verification failed"):
+        model.speculative_verify_hidden(mx.array([[4, 5, 6, 7]]), cache)
+    for actual, expected in zip(cache, before):
+        assert actual.offset == expected.offset
+        equal(actual.state, expected.state, atol=0, rtol=0)
 
 
 def test_granite_docling_mtp_head_logits_are_not_scaled():

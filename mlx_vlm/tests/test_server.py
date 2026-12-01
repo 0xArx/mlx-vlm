@@ -743,6 +743,58 @@ class TestContinuation:
         expected_ttl = 120 if ttl is None else ttl
         assert all(c["idle_timeout_seconds"] == expected_ttl for c in checkpoints)
 
+    @pytest.mark.parametrize(
+        "generation_prompt, keeps_it",
+        [
+            # Gemma 4 with thinking off: an empty thought channel follows the
+            # header that a past model turn renders.
+            ("<|turn>model\n<|channel>thought\n<channel|>", True),
+            ("<|turn>model\n", True),
+            # A generation prompt that does not extend the history's header
+            # keeps the rendered history.
+            ("<|turn>assistant\n", False),
+        ],
+    )
+    @pytest.mark.parametrize("cut", ["The sea is wide", "<p>The sea", ""])
+    def test_continue_final_message_keeps_generation_prompt(
+        self, generation_prompt, keeps_it, cut
+    ):
+        def template(processor, config, messages, add_generation_prompt, **kwargs):
+            text = "".join(
+                f"<|turn>{'model' if m['role'] == 'assistant' else m['role']}\n"
+                f"{m['content']}<turn|>\n"
+                for m in messages
+            )
+            return text + (generation_prompt if add_generation_prompt else "")
+
+        asked = [{"role": "user", "content": "Describe the sea."}]
+        record = NS(
+            body={"continue_final_message": True},
+            prompt=None,
+            initial_prefix="",
+            parts=[],
+        )
+        state = continuation.StreamState(record)
+        token = continuation.ACTIVE.set(state)
+        try:
+            head = continuation.render_prompt(
+                template, None, None, asked + [{"role": "assistant", "content": cut}]
+            )
+            prompt, *_ = continuation.prepare_generation(head, None, None, NS(), None)
+        finally:
+            continuation.ACTIVE.reset(token)
+        turn = template(None, None, asked, add_generation_prompt=True)
+        history = template(
+            None,
+            None,
+            asked + [{"role": "assistant", "content": cut}],
+            add_generation_prompt=False,
+        )
+        expected = turn + cut if keeps_it else history[: -len("<turn|>\n")]
+        assert prompt == expected
+        if keeps_it:
+            assert state.prefix == cut
+
     def test_client_timeout_metadata_does_not_change_server_retention(self):
         record = continuation.Generation(
             {},

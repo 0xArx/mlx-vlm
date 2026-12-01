@@ -503,12 +503,23 @@ def render_prompt(template, *args, **kwargs):
             if left != right:
                 break
             boundary += 1
+        prompt = rendered[:boundary]
+        if boundary < len(base) and not reasoning:
+            # Gemma 4 with thinking off opens its generation prompt with an
+            # empty thought channel that a past model turn does not render.
+            # When the generation prompt extends the history's turn header,
+            # keep it whole: the model wrote the unfinished answer after it.
+            last[key] = marker
+            header = template(processor, config, messages, *rest, **kwargs)
+            header = header[: header.rindex(marker)]
+            if base.startswith(header) and rendered.startswith(header):
+                boundary, prompt = len(header), base
         state.prefix = rendered[boundary:]
         state.record.initial_prefix = state.prefix
         state.previous = {"content": len(content), "reasoning": len(reasoning)}
         state.remaining = dict(state.previous)
         state.delivered = dict(state.previous)
-        return rendered[:boundary]
+        return prompt
     return template(*args, **kwargs)
 
 

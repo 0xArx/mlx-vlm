@@ -716,20 +716,20 @@ def test_block_declines_mixed_plans_and_rejected_pipeline(monkeypatch):
     q = mx.zeros((1, 16, 4, 128), mx.bfloat16)
     k = v = mx.zeros((1, 4, 4100, 128), mx.bfloat16)
     monkeypatch.setattr(
-        attention, "vector_plan", lambda n, *_: ("two_pass", 64 + n % 2 * 64)
+        attention_verifier, "vector_plan", lambda n, *_: ("two_pass", 64 + n % 2 * 64)
     )
     assert (
         attention_verifier.decode_attention_block(q, k, v, scale=1, mask=None) is None
     )
-    monkeypatch.setattr(attention, "vector_plan", lambda *_: ("two_pass", 64))
+    monkeypatch.setattr(attention_verifier, "vector_plan", lambda *_: ("two_pass", 64))
     launches = []
 
     def reject(**kwargs):
         launches.append(True)
         raise ValueError("unsupported threadgroup size")
 
-    monkeypatch.setattr(attention, "_block_kernel", lambda: reject)
-    monkeypatch.setattr(attention, "LAUNCHABLE", {})
+    monkeypatch.setattr(attention_verifier, "_block_kernel", lambda: reject)
+    monkeypatch.setattr(attention_verifier, "LAUNCHABLE", {})
     for _ in range(2):
         assert (
             attention_verifier.decode_attention_block(q, k, v, scale=1, mask=None)
